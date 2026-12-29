@@ -1,0 +1,28 @@
+# Runs the normal container image on the Incus host with the local Incus socket. Podman, not Docker: Docker's firewall rules
+# cut off Incus bridges. Installed by deploy/release.sh.
+[Unit]
+Description=Crispr linux-instances (rental backend)
+After=network-online.target incus.socket linux-instances-db.service
+Wants=network-online.target linux-instances-db.service
+# A restarted incus.socket is a new file: the old mount would point nowhere.
+Requires=incus.socket
+PartOf=incus.socket
+
+[Service]
+EnvironmentFile=/etc/crisper/linux-instances/image.env
+EnvironmentFile=/etc/crisper/linux-instances/host.env
+ExecStart=/usr/bin/podman run --rm --replace --name linux-instances \
+  --network linux-instances:ip=10.90.9.3 \
+  --env-file /etc/crisper/linux-instances/app.env \
+  --publish ${MANAGEMENT_ADDRESS}:8443:8081 \
+  --volume /var/lib/incus/unix.socket:/var/lib/incus/unix.socket \
+  --volume /etc/crisper/linux-instances/tls:/etc/crisper/linux-instances/tls:ro \
+  --group-add ${INCUS_GID} \
+  --read-only --cap-drop all --security-opt no-new-privileges --memory 512m --cpus 1 --pids-limit 200 --log-driver passthrough \
+  ${IMAGE_REPO}:${IMAGE_TAG}
+ExecStop=/usr/bin/podman stop --time 20 linux-instances
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

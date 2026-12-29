@@ -1,0 +1,5 @@
+The names CRISPR and Crispr One and the logo of the student club CRISPR belong to the club and are not under the MIT licence. This repository
+contains no logo.
+
+Programs that are downloaded when you build, install or test this, and are not part of this repository:
+Incus, Podman, PostgreSQL, RabbitMQ, Node.js, Debian and Ubuntu images, and the npm packages named in package-lock.json. Each has its own licence.

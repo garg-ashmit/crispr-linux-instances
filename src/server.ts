@@ -1,0 +1,98 @@
+import { Gauge } from 'prom-client';
+import { buildApp } from './app.js';
+import { Bastion } from './bastion.js';
+import { loadConfig } from './config.js';
+import { Exports, S3Store } from './exports.js';
+import { Incus } from './incus/client.js';
+import { KEY, instanceName, type Plan } from './incus/policy.js';
+import { Loops } from './loops.js';
+import { AmqpPublisher, relayOnce } from './outbox.js';
+import { Rentals } from './rentals.js';
+import { Leader, Store } from './store.js';
+import { reading, suspicions } from './usage.js';
+
+const cfg = loadConfig();
+const logError = (what: string) => (err: Error): void =>
+  console.error(JSON.stringify({ ts: new Date().toISOString(), level: 'error', service: 'linux-instances', msg: `${what}: ${err.message}` }));
+
+const incus = new Incus(cfg.incusSocket);
+const store = new Store(cfg.databaseUrl, logError('database pool'));
+
+const { app, rentals, exports, metrics } = buildApp({
+  logLevel: cfg.logLevel,
+  tls: cfg.tls,
+  services: (log) => {
+    const rentals = new Rentals(incus, store, cfg, log);
+    return { rentals, exports: cfg.exports && new Exports(incus, store, rentals, new S3Store(cfg.exports), cfg.envName, log) };
+  },
+  store,
+  exportsBucket: cfg.exports?.bucket,
+  checks: { incus: () => incus.call('GET', '/1.0'), database: () => store.ping() },
+  issuer: cfg.issuer,
+  jwksUrl: cfg.jwksUrl,
+  jwks: cfg.jwks,
+  allowedClients: cfg.allowedClients,
+});
+rentals.hooks = {
+  sample: async (rentalId) => {
+    const inst = await incus.findInstance(instanceName(rentalId));
+    if (inst) await store.addUsage([reading(await incus.withState(inst))]);
+  },
+  cancelExport: async (rentalId) => exports?.cancel(rentalId),
+};
+
+const suspects = new Gauge({ name: 'rental_abuse_suspects', help: 'Rentals with a pattern like mining or scanning', labelNames: ['kind'], registers: [metrics] });
+const share = new Gauge({ name: 'host_share', help: 'Share in use: memory and storage promised to plans (of what may be promised), pool really filled', labelNames: ['kind'], registers: [metrics] });
+let known = new Set<string>();
+
+async function capacity(): Promise<void> {
+  const s = await rentals.capacity.shares(await incus.listAllInstances());
+  for (const kind of ['memory', 'storage', 'pool'] as const) share.set({ kind }, s[kind]);
+  await rentals.capacity.relieve(s.pool);
+}
+
+async function meter(): Promise<void> {
+  const machines = (await incus.listAllInstances(true)).filter((i) => i.config[KEY.rentalId]);
+  await store.addUsage(machines.map(reading));
+  const byId = new Map(machines.map((i) => [i.config[KEY.rentalId]!, i]));
+  const found = suspicions(await store.activity(cfg.abuse.hours), new Map([...byId].map(([id, i]) => [id, JSON.parse(i.config[KEY.plan]!) as Plan])), cfg.abuse);
+  for (const s of found) {
+    if (!known.has(`${s.kind} ${s.rental_id}`)) app.log.warn({ ...s, sub: byId.get(s.rental_id)?.config[KEY.ownerSub] }, 'suspicious use of a machine');
+  }
+  known = new Set(found.map((s) => `${s.kind} ${s.rental_id}`));
+  for (const kind of ['mining', 'scanning'] as const) suspects.set({ kind }, found.filter((s) => s.kind === kind).length);
+}
+
+if (!cfg.tls) app.log.warn('TLS_CERT_FILE is not set: plain HTTP, for local development only');
+for (const [name, on] of Object.entries({ exports, events: cfg.amqpUrl, bastion: cfg.bastionInstance })) if (!on) app.log.warn(`${name}: not configured, switched off`);
+
+await app.listen({ port: cfg.port, host: cfg.listenHost });
+
+const loops = new Loops(new Leader(cfg.databaseDirectUrl, logError('leader connection')), app.log, metrics);
+const publisher = cfg.amqpUrl ? new AmqpPublisher(cfg.amqpUrl, cfg.amqpDeclare) : undefined;
+loops.start('reconcile', cfg.reconcileSeconds, () => rentals.reconcileOnce());
+loops.start('metering', cfg.usage.intervalSeconds, meter);
+loops.start('capacity', 300, capacity);
+loops.start('housekeeping', 3600, async () => {
+  await store.purge({ outboxDays: cfg.outboxRetentionDays, usageDays: cfg.usage.retentionDays });
+  await exports?.expire();
+});
+if (exports) loops.start('exports', 5, () => exports.step());
+if (publisher) loops.start('outbox', 1, async () => await publisher.ready() && relayOnce(store.pool, publisher.publish));
+if (cfg.bastionInstance) {
+  const bastion = new Bastion(incus, cfg.bastionInstance);
+  loops.start('bastion', 10, () => bastion.sync());
+}
+
+let stopping = false;
+async function stop(signal: string): Promise<void> {
+  if (stopping) return;
+  stopping = true;
+  app.log.info({ signal }, 'shutting down');
+  // Work inside Incus goes on without us; the loops pick it up after the restart.
+  await Promise.allSettled([app.close(), loops.stop()]);
+  await Promise.allSettled([publisher?.close(), store.close()]);
+  process.exit(0);
+}
+process.on('SIGTERM', () => void stop('SIGTERM'));
+process.on('SIGINT', () => void stop('SIGINT'));

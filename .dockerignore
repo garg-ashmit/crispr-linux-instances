@@ -1,0 +1,9 @@
+node_modules
+dist
+test
+dev
+.env
+*.log
+*.pem
+*.key
+*.crt

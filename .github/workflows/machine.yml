@@ -1,0 +1,35 @@
+# The whole thing on a fresh machine (Debian 13, a strict firewall, an older processor, a second disk): installed from nothing by the scripts of
+# RUNBOOK.txt, rehearsal of failures and repairs, then every live isolation test with real student machines. About 45 minutes,
+# so only by hand; the same runs on a laptop: dev/test-machine.sh.
+name: machine
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: machine-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  machine:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with: { node-version: 22, cache: npm }
+      - run: npm ci
+      - name: Prepare for the VM (this computer is thrown away after the job)
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+          sudo apt-get -qq update && sudo apt-get -qq install -y qemu-system-x86 qemu-utils genisoimage >/dev/null
+          sudo chmod 666 /dev/kvm
+          MEMORY=5120; [ "$(free -m | awk '/^Mem/{print $2}')" -lt 12000 ] || MEMORY=8192
+          { echo "MEMORY=$MEMORY"; echo "CPUS=$(nproc)"; echo "CONTAINER_ENGINE=docker"; } >> "$GITHUB_ENV"
+          nproc; free -m; df -h /
+      - run: dev/test-machine.sh create
+      - run: dev/test-machine.sh install
+      - run: dev/test-machine.sh rehearsal
+      - run: dev/test-machine.sh test
+      - if: failure()
+        run: dev/test-machine.sh ssh 'sudo journalctl -u linux-instances -u linux-instances-db -u crisper-walls -u incus -n 150 --no-pager -o short-iso; sudo nft list ruleset | head -150; free -m; df -h'

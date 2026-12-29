@@ -1,0 +1,561 @@
+import { createHash } from 'node:crypto';
+import type { FastifyBaseLogger } from 'fastify';
+import { Incus, IncusError, type Instance } from './incus/client.js';
+import {
+  KEY, PolicyError, addressPlan, checkPlan, checkRentalId, checkSpec, instanceConfig, instanceDevices, instanceName, projectConfig, projectName,
+  type Plan, type Spec,
+} from './incus/policy.js';
+import { Capacity, need } from './capacity.js';
+import { KEY_FILE, STUDENT_USER, userData } from './cloudinit.js';
+import type { Config } from './config.js';
+import type { RentalRow, Store } from './store.js';
+
+export type RentalState = 'pending' | 'running' | 'suspended' | 'failed' | 'deleted';
+
+/** GET /v1/rentals/{id} answer. */
+export interface RentalView {
+  rental_id: string;
+  backend: 'linux-instances';
+  state: RentalState;
+  /** Common shape for all backends; empty unless the machine runs. */
+  endpoints: { kind: 'ssh'; host: string; port: number; user: string; command: string }[];
+  message: string;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export class Conflict extends PolicyError {
+  constructor(message: string, code = 'conflict') {
+    super(message, 409, code);
+  }
+}
+
+export class NotFound extends PolicyError {
+  constructor(what = 'rental') {
+    super(`No such ${what}`, 404, `unknown_${what}`);
+  }
+}
+
+/** What stopping or deleting a machine needs from the rest of the service. */
+export interface Hooks {
+  /** Takes a usage sample now, so the time since the last one is not lost. */
+  sample?: (rentalId: string) => Promise<void>;
+  /** Stops a running export of this rental. */
+  cancelExport?: (rentalId: string) => Promise<void>;
+}
+
+/** Where Incus keeps the first host uid of a container. */
+const IDMAP = 'volatile.idmap.base';
+
+/** Longer than cloud-init needs to write its files on the first boot. */
+const FIRST_BOOT_MS = 120_000;
+
+const MSG = {
+  creating: 'The machine is being prepared and started.',
+  createFailed: 'The machine could not be created. Try again, or delete it and rent a new one.',
+  startFailed: 'The machine could not be started. Try to resume it, or ask the club admins for help.',
+  running: 'The machine is running.',
+  suspended: 'The machine is stopped. Your files are kept.',
+  stopping: 'The machine is stopping.',
+  deleting: 'The machine is being deleted.',
+  deleted: 'The machine and its data were deleted.',
+  gone: 'The machine no longer exists on the server.',
+};
+
+/** The value sshd logs for this key, so a login on the bastion can be matched to a rental. */
+export const fingerprint = (key: string): string => `SHA256:${createHash('sha256').update(Buffer.from(key.split(' ')[1]!, 'base64')).digest('base64').replace(/=+$/, '')}`;
+
+/**
+ * Rental lifecycle over Incus. What runs is described by Incus (instance config user.crisper.*); the database remembers the last
+ * announced state, the address, and rentals that have no machine any more. Every step can be repeated, and reconcileOnce finishes
+ * whatever a crash interrupted.
+ */
+export class Rentals {
+  /** Serialises work per rental inside this process. Run ONE copy (see RUNBOOK). */
+  private readonly locks = new Map<string, Promise<unknown>>();
+  /** Work that goes on after the answer, so tests and shutdown can wait for it. */
+  readonly background = new Set<Promise<unknown>>();
+  private lastCreate: Promise<unknown> = Promise.resolve();
+  hooks: Hooks = {};
+  readonly capacity: Capacity;
+  private readonly addresses: ReturnType<typeof addressPlan>;
+
+  constructor(private readonly incus: Incus, private readonly store: Store, private readonly cfg: Config, private readonly log: FastifyBaseLogger) {
+    this.addresses = addressPlan(cfg.gatewayCidr);
+    this.capacity = new Capacity(incus, cfg, log);
+  }
+
+  private async locked<T>(rentalId: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.locks.get(rentalId) ?? Promise.resolve();
+    const run = prev.catch(() => undefined).then(fn);
+    const tail = run.catch(() => undefined);
+    this.locks.set(rentalId, tail);
+    void tail.then(() => { if (this.locks.get(rentalId) === tail) this.locks.delete(rentalId); });
+    return run;
+  }
+
+  isBusy(rentalId: string): boolean {
+    return this.locks.has(rentalId);
+  }
+
+  private track(work: Promise<unknown>): void {
+    const settled = work.catch(() => undefined);
+    this.background.add(settled);
+    void settled.then(() => this.background.delete(settled));
+  }
+
+  /**
+   * Runs one change under the rental's lock. The core gives up after 10 seconds, so slow work goes on in the background and the
+   * answer is the state so far. `fn` may also give its answer early and keep the lock.
+   */
+  private async change(action: string, rentalId: string, fn: (answer: (v: RentalView) => void) => Promise<RentalView>): Promise<RentalView> {
+    let answer!: (v: RentalView) => void;
+    const early = new Promise<RentalView>((r) => { answer = r; });
+    const work = this.locked(rentalId, () => fn(answer));
+    this.track(work);
+    let timer: NodeJS.Timeout | undefined;
+    const slow = new Promise<undefined>((r) => { timer = setTimeout(() => r(undefined), this.cfg.answerMs); });
+    try {
+      const done = await Promise.race([work, early, slow]);
+      if (done) {
+        work.catch((err: unknown) => this.log.error({ err, rental_id: rentalId, action }, 'rental change failed after the answer'));
+        return done;
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+    work.catch((err: unknown) => this.log.error({ err, rental_id: rentalId, action }, 'rental change failed after the answer'));
+    return { ...await this.get(rentalId), state: 'pending', endpoints: [] };
+  }
+
+  private settings() {
+    return { network: this.cfg.network, storagePool: this.cfg.storagePool, snapshotSchedule: this.cfg.snapshotSchedule, snapshotExpiry: this.cfg.snapshotExpiry, diskRead: this.cfg.diskRead, diskWrite: this.cfg.diskWrite };
+  }
+
+  // ----------------------------------------------------------------------------------------------------------------- reads
+
+  async get(rentalId: string): Promise<RentalView> {
+    checkRentalId(rentalId);
+    const row = await this.store.rental(rentalId);
+    if (row?.state === 'deleted') return this.fromRow(row);
+    const inst = await this.incus.findInstance(instanceName(rentalId));
+    if (inst) return this.view(inst, row);
+    if (!row) throw new NotFound();
+    return this.fromRow(row);
+  }
+
+  private fromRow(r: RentalRow): RentalView {
+    const deleting = r.deleting_at && r.state !== 'deleted';
+    return {
+      rental_id: r.rental_id, backend: 'linux-instances', state: deleting ? 'pending' : r.state, endpoints: [], message: deleting ? MSG.deleting : r.reason,
+      created_at: r.created_at.toISOString(), updated_at: r.updated_at.toISOString(),
+    };
+  }
+
+  private view(inst: Instance, row?: RentalRow): RentalView {
+    const desired = inst.config[KEY.desired] ?? 'running';
+    const [state, message]: [RentalState, string] =
+      row?.deleting_at ? ['pending', MSG.deleting]
+      : inst.config[KEY.message] ? ['failed', inst.config[KEY.message]!]
+      : desired === 'running' ? (inst.status === 'Running' ? ['running', MSG.running] : ['pending', MSG.creating])
+      : inst.status === 'Stopped' ? ['suspended', MSG.suspended] : ['pending', MSG.stopping];
+    const ip = inst.devices.eth0?.['ipv4.address'];
+    return {
+      rental_id: inst.config[KEY.rentalId]!,
+      backend: 'linux-instances',
+      state,
+      endpoints: state === 'running' && ip
+        ? [{ kind: 'ssh', host: ip, port: 22, user: STUDENT_USER, command: `ssh -J ${this.cfg.bastionUser}@${this.cfg.bastionHost} ${STUDENT_USER}@${ip}` }]
+        : [],
+      message,
+      created_at: inst.created_at,
+      updated_at: inst.config[KEY.updatedAt] ?? inst.created_at,
+    };
+  }
+
+  /** The machine as it is now, announced if its state changed. */
+  private async settle(inst: Instance): Promise<RentalView> {
+    const v = this.view(await this.incus.getInstance(inst.project, inst.name) ?? inst);
+    await this.store.announce(v.rental_id, inst.config[KEY.ownerSub]!, v.state, v.message);
+    return v;
+  }
+
+  // ----------------------------------------------------------------------------------------------------------------- writes
+
+  /** PUT: create, or update the plan of an existing machine. Idempotent on rental_id. */
+  async put(rentalId: string, body: unknown): Promise<RentalView> {
+    checkRentalId(rentalId);
+    const b = (body ?? {}) as { owner_sub?: unknown; plan?: unknown; spec?: unknown };
+    if (typeof b.owner_sub !== 'string') throw new PolicyError('owner_sub is required');
+    const ownerSub = b.owner_sub;
+    projectName(ownerSub);
+    const plan = checkPlan(b.plan, this.cfg.planCeiling, this.cfg.allowVms);
+    const spec = checkSpec(b.spec, this.cfg.images);
+    const img = this.cfg.images[spec.image]!;
+    if (plan.extra?.instance_type === 'vm' && !img.server && !img.vmAlias) throw new PolicyError(`${spec.image} is not offered as a virtual machine`);
+    return this.change('put', rentalId, async (answer) => {
+      const row = await this.store.rental(rentalId);
+      if (row && row.owner_sub !== ownerSub) throw new Conflict('rental_id belongs to another owner');
+      if (row?.deleting_at) throw new Conflict('This rental was deleted. Use a new rental_id.', 'deleted');
+      const inst = await this.incus.findInstance(instanceName(rentalId));
+      if (inst) return this.update(rentalId, inst, ownerSub, plan, spec);
+      return this.create(rentalId, ownerSub, plan, spec, answer);
+    });
+  }
+
+  private async update(rentalId: string, inst: Instance, ownerSub: string, plan: Plan, spec: Spec): Promise<RentalView> {
+    if (inst.config[KEY.ownerSub] !== ownerSub) throw new Conflict('rental_id belongs to another owner');
+    if (inst.config[KEY.image] !== spec.image) throw new Conflict('The image of an existing machine cannot be changed.');
+    const oldPlan = JSON.parse(inst.config[KEY.plan] ?? '{}') as Plan;
+    if ((oldPlan.extra?.instance_type ?? 'container') !== plan.extra?.instance_type) throw new Conflict('A container cannot become a vm or the other way round.');
+    if (JSON.stringify(oldPlan) !== JSON.stringify(plan)) {
+      if (plan.storage_gib < oldPlan.storage_gib) throw new Conflict('Storage cannot be made smaller.');
+      const vm = plan.extra?.instance_type === 'vm';
+      // Incus cannot do all of this to a running VM, and would apply only a part.
+      if (vm && inst.status === 'Running' && plan.memory_mib + plan.storage_gib + plan.cpu_millicores !== oldPlan.memory_mib + oldPlan.storage_gib + oldPlan.cpu_millicores)
+        throw new Conflict('Stop the virtual machine first, then change its plan.', 'must_be_stopped');
+      try {
+        await this.capacity.reserve(rentalId, need(plan, inst.config[KEY.desired] === 'running'), () => this.incus.patchInstance(inst.project, inst.name, {
+          config: { ...instanceConfig(plan, this.settings()), [KEY.plan]: JSON.stringify(plan), [KEY.updatedAt]: new Date().toISOString() },
+          devices: instanceDevices(plan, this.settings(), inst.devices.eth0!['ipv4.address']!),
+        }));
+      } catch (e) {
+        throw this.refused(e, rentalId, 'The new plan could not be applied.');
+      }
+      this.log.info({ rental_id: rentalId, sub: ownerSub, action: 'update_plan', plan }, 'rental plan updated');
+    }
+    if (inst.config[KEY.sshKey] !== spec.ssh_public_key) {
+      // From here on the bastion only lets the new key through; the loop repeats the rest until it is done.
+      await this.incus.patchInstance(inst.project, inst.name, { config: { [KEY.sshKey]: spec.ssh_public_key, [KEY.updatedAt]: new Date().toISOString() } });
+      this.log.info({ rental_id: rentalId, sub: ownerSub, action: 'change_key', key: fingerprint(spec.ssh_public_key) }, 'rental key changed');
+      await this.installKey((await this.incus.getInstance(inst.project, inst.name))!);
+    }
+    return this.settle(inst);
+  }
+
+  /** Puts a changed key into the machine. If that is not possible now, the reconcile loop tries again. */
+  private async installKey(inst: Instance): Promise<void> {
+    const key = inst.config[KEY.sshKey];
+    if (!key || key === (inst.config[KEY.keyInstalled] ?? key)) return;
+    // A VM takes files only while it runs. During the first boot cloud-init would write the first key over ours.
+    if ((inst.type === 'virtual-machine' && inst.status !== 'Running') || Date.now() - Date.parse(inst.created_at) < FIRST_BOOT_MS) return;
+    try {
+      await this.incus.putFile(inst.project, inst.name, KEY_FILE, `${key}\n`);
+      await this.incus.patchInstance(inst.project, inst.name, { config: { [KEY.keyInstalled]: key } });
+      this.log.info({ rental_id: inst.config[KEY.rentalId], sub: inst.config[KEY.ownerSub], action: 'install_key' }, 'new key installed');
+    } catch (err) {
+      this.log.warn({ err, rental_id: inst.config[KEY.rentalId] }, 'new key not installed yet');
+    }
+  }
+
+  /** Incus said no (quota, restriction): tell the caller in plain words, keep the details in the log. */
+  private refused(e: unknown, rentalId: string, message: string): unknown {
+    if (!(e instanceof IncusError) || e.code >= 500) return e;
+    this.log.warn({ err: e, rental_id: rentalId }, 'refused by incus');
+    return new Conflict(`${message} It may not fit in the student's limits.`, 'refused');
+  }
+
+  /** Creates the student's project, or re-applies its limits and restrictions if they drifted. */
+  async ensureProject(ownerSub: string): Promise<string> {
+    const project = projectName(ownerSub);
+    const want = projectConfig(this.cfg.projectLimits, this.cfg.network);
+    let p = await this.incus.getProject(project);
+    if (!p) {
+      try {
+        await this.incus.createProject(project, `Crispr student ${ownerSub}`, want);
+        this.log.info({ sub: ownerSub, project, action: 'create_project' }, 'student project created');
+        return project;
+      } catch (e) {
+        // A parallel request for another rental of the same student may have created it.
+        p = await this.incus.getProject(project);
+        if (!p) throw e;
+      }
+    }
+    if (Object.entries(want).some(([k, v]) => (p.config[k] ?? '') !== v)) {
+      await this.incus.putProject({ ...p, config: { ...p.config, ...want } });
+      this.log.info({ sub: ownerSub, project, action: 'update_project' }, 'student project limits re-applied');
+    }
+    return project;
+  }
+
+  /** Keeps the rental's lock until the machine runs, so that a delete or suspend sent meanwhile finds a finished machine. */
+  private async create(rentalId: string, ownerSub: string, plan: Plan, spec: Spec, answer: (v: RentalView) => void): Promise<RentalView> {
+    await this.store.announce(rentalId, ownerSub, 'pending', MSG.creating);
+    let op: string | undefined;
+    let project: string;
+    const createDone = await this.createTurn();
+    try {
+      if ((await this.store.rental(rentalId))?.deleting_at) throw new Conflict('This rental was deleted.', 'deleted');
+      project = await this.ensureProject(ownerSub);
+      const inUse = (await this.incus.listAllInstances()).filter((i) => i.name !== instanceName(rentalId)).map((i) => i.devices.eth0?.['ipv4.address'] ?? '');
+      const address = await this.store.address(rentalId, new Set(inUse), this.addresses.next);
+      if (!address) throw new Conflict('No free address for another machine. Ask the club admins.', 'full');
+      const img = this.cfg.images[spec.image]!;
+      const now = new Date().toISOString();
+      const vm = plan.extra?.instance_type === 'vm';
+      op = await this.capacity.reserve(rentalId, need(plan, true), () => this.incus.createInstance(project, {
+        name: instanceName(rentalId),
+        type: vm ? 'virtual-machine' : 'container',
+        source: { type: 'image', alias: vm ? img.vmAlias ?? img.alias : img.alias, ...(img.server ? { server: img.server, protocol: img.protocol ?? 'simplestreams' } : {}) },
+        profiles: [],
+        config: {
+          ...instanceConfig(plan, this.settings()),
+          'cloud-init.user-data': userData(spec.ssh_public_key),
+          'boot.autostart': 'true',
+          [KEY.rentalId]: rentalId,
+          [KEY.ownerSub]: ownerSub,
+          [KEY.plan]: JSON.stringify(plan),
+          [KEY.image]: spec.image,
+          [KEY.sshKey]: spec.ssh_public_key,
+          [KEY.keyInstalled]: spec.ssh_public_key,
+          [KEY.desired]: 'running',
+          [KEY.startedAt]: now,
+          [KEY.updatedAt]: now,
+        },
+        devices: instanceDevices(plan, this.settings(), address),
+      }));
+    } catch (e) {
+      createDone();
+      // The core may have its answer already (queued creates): then this message is all the student sees.
+      await this.store.announce(rentalId, ownerSub, 'failed', e instanceof PolicyError ? e.message : MSG.createFailed);
+      throw this.refused(e, rentalId, 'The machine could not be created.');
+    }
+    this.log.info({ rental_id: rentalId, sub: ownerSub, action: 'create', image: spec.image, plan, key: fingerprint(spec.ssh_public_key) }, 'rental create started');
+    const row = async () => this.fromRow((await this.store.rental(rentalId))!);
+    try {
+      answer(await row());
+      await this.incus.wait(op, 1800);
+      await this.checkIdmap(project, instanceName(rentalId));
+    } catch (err) {
+      this.log.error({ rental_id: rentalId, sub: ownerSub, action: 'create', err }, 'rental create failed');
+      await this.store.announce(rentalId, ownerSub, 'failed', MSG.createFailed);
+      return row();
+    } finally {
+      createDone();
+    }
+    const inst = (await this.store.rental(rentalId))?.deleting_at ? null : await this.incus.getInstance(project, instanceName(rentalId));
+    return inst ? this.start(inst) : row();
+  }
+
+  /**
+   * One create at a time: Incus (6.0.4) gives containers created at the same moment the same host uid range, and a restricted project
+   * does not let us choose it. Resolves when it is our turn; call the result when the create is over.
+   */
+  private async createTurn(): Promise<() => void> {
+    const before = this.lastCreate;
+    let done!: () => void;
+    this.lastCreate = new Promise<void>((r) => { done = r; });
+    await before;
+    return done;
+  }
+
+  /** Removes a new container that shares its host uid range with another one, before it ever runs. */
+  private async checkIdmap(project: string, name: string): Promise<void> {
+    const all = await this.incus.listAllInstances();
+    const base = all.find((i) => i.name === name)?.config[IDMAP];
+    if (!base || !all.some((i) => i.name !== name && i.config[IDMAP] === base)) return;
+    await this.incus.deleteInstance(project, name);
+    throw new Error(`host uid range ${base} is already in use`);
+  }
+
+  /** recordFailure=false (reconciler): a start that races an unfinished create is retried on the next pass, not marked failed. */
+  private async start(inst: Instance, recordFailure = true): Promise<RentalView> {
+    const ids = { rental_id: inst.config[KEY.rentalId], sub: inst.config[KEY.ownerSub], action: 'start' };
+    try {
+      await this.incus.setState(inst.project, inst.name, 'start');
+      this.log.info(ids, 'rental started');
+    } catch (err) {
+      this.log.error({ ...ids, err }, 'rental start failed');
+      if (recordFailure) await this.incus.patchInstance(inst.project, inst.name, { config: { [KEY.message]: MSG.startFailed } });
+    }
+    return this.settle(inst);
+  }
+
+  /** Works without the database too: stopping an abusive machine must not depend on it. */
+  suspend(rentalId: string): Promise<RentalView> {
+    checkRentalId(rentalId);
+    return this.change('suspend', rentalId, async () => this.suspendNow(await this.mustFind(rentalId)));
+  }
+
+  private async suspendNow(inst: Instance): Promise<RentalView> {
+    const rentalId = inst.config[KEY.rentalId]!;
+    await this.incus.patchInstance(inst.project, inst.name, { config: { [KEY.desired]: 'suspended', 'boot.autostart': 'false', [KEY.updatedAt]: new Date().toISOString() } });
+    await this.clearMessage(inst);
+    await this.stop(inst);
+    this.log.info({ rental_id: rentalId, sub: inst.config[KEY.ownerSub], action: 'suspend' }, 'rental suspended');
+    try {
+      return await this.settle(inst);
+    } catch (err) {
+      this.log.error({ err, rental_id: rentalId }, 'state not recorded; the reconcile loop repeats it');
+      return this.view(await this.incus.getInstance(inst.project, inst.name) ?? inst);
+    }
+  }
+
+  resume(rentalId: string): Promise<RentalView> {
+    checkRentalId(rentalId);
+    return this.change('resume', rentalId, async () => {
+      const inst = await this.mustFind(rentalId);
+      if ((await this.store.rental(rentalId))?.deleting_at) throw new Conflict('This rental is being deleted.', 'deleted');
+      const now = new Date().toISOString();
+      // A repeated resume must not extend plan.max_runtime_seconds.
+      const again = inst.config[KEY.desired] === 'running' && !inst.config[KEY.message];
+      await this.capacity.reserve(rentalId, need(JSON.parse(inst.config[KEY.plan]!) as Plan, true), () =>
+        this.incus.patchInstance(inst.project, inst.name, { config: { [KEY.desired]: 'running', 'boot.autostart': 'true', [KEY.updatedAt]: now, ...(again ? {} : { [KEY.startedAt]: now }) } }));
+      await this.clearMessage(inst);
+      this.log.info({ rental_id: rentalId, sub: inst.config[KEY.ownerSub], action: 'resume' }, 'rental resumed');
+      return inst.status === 'Running' ? this.settle(inst) : this.start(inst);
+    });
+  }
+
+  /** Stops and starts a machine, for a student who locked themselves out or hung it. Does not extend plan.max_runtime_seconds. */
+  restart(rentalId: string): Promise<RentalView> {
+    checkRentalId(rentalId);
+    return this.change('restart', rentalId, async () => {
+      const inst = await this.mustFind(rentalId);
+      if ((await this.store.rental(rentalId))?.deleting_at) throw new Conflict('This rental is being deleted.', 'deleted');
+      if (inst.config[KEY.desired] !== 'running') throw new Conflict('The machine is stopped. Resume it instead.', 'suspended');
+      await this.clearMessage(inst);
+      // If we die in between, the reconcile loop starts it.
+      await this.stop(inst);
+      this.log.info({ rental_id: rentalId, sub: inst.config[KEY.ownerSub], action: 'restart' }, 'rental restarted');
+      return this.start(inst);
+    });
+  }
+
+  /** Removes the machine, its disk and its snapshots. Safe to repeat; an unknown rental counts as deleted. */
+  async delete(rentalId: string): Promise<RentalView> {
+    checkRentalId(rentalId);
+    let row = await this.store.rental(rentalId);
+    if (!row) {
+      const inst = await this.incus.findInstance(instanceName(rentalId));
+      if (!inst) {
+        return { rental_id: rentalId, backend: 'linux-instances', state: 'deleted', endpoints: [], message: MSG.deleted, created_at: null, updated_at: null };
+      }
+      await this.settle(inst);
+      row = await this.store.rental(rentalId);
+    }
+    if (row!.state === 'deleted') return this.fromRow(row!);
+    // From here on the reconcile loop finishes the job even if this process dies.
+    await this.store.markDeleting(rentalId);
+    return this.change('delete', rentalId, () => this.deleteNow(rentalId, row!.owner_sub));
+  }
+
+  private async deleteNow(rentalId: string, ownerSub: string): Promise<RentalView> {
+    await this.hooks.cancelExport?.(rentalId);
+    const inst = await this.incus.findInstance(instanceName(rentalId));
+    if (inst) {
+      await this.stop(inst, true);
+      await this.incus.deleteInstance(inst.project, inst.name);
+    }
+    await this.store.announce(rentalId, ownerSub, 'deleted', MSG.deleted);
+    this.log.info({ rental_id: rentalId, sub: ownerSub, action: 'delete' }, 'rental deleted');
+    return this.fromRow((await this.store.rental(rentalId))!);
+  }
+
+  /** The machine of a rental that must have one. */
+  async mustFind(rentalId: string): Promise<Instance> {
+    const inst = await this.incus.findInstance(instanceName(rentalId));
+    if (inst) return inst;
+    const row = await this.store.rental(rentalId);
+    if (!row) throw new NotFound();
+    if (row.deleting_at) throw new Conflict('This rental was deleted.', 'deleted');
+    throw new Conflict('This rental has no machine: send PUT again or delete it.', 'no_machine');
+  }
+
+  private async stop(inst: Instance, force = false): Promise<void> {
+    if ((await this.incus.getState(inst.project, inst.name))?.status === 'Stopped') return;
+    await this.sample(inst);
+    try {
+      await this.incus.setState(inst.project, inst.name, 'stop', force ? { force, timeout: 10 } : { timeout: 30 });
+    } catch (e) {
+      if (force) throw e;
+      await this.incus.setState(inst.project, inst.name, 'stop', { force: true, timeout: 10 });
+    }
+    // Closes the running period, so the time until the next start is not counted.
+    await this.sample(inst);
+  }
+
+  private async sample(inst: Instance): Promise<void> {
+    try {
+      await this.hooks.sample?.(inst.config[KEY.rentalId]!);
+    } catch (err) {
+      this.log.error({ err, rental_id: inst.config[KEY.rentalId] }, 'usage sample failed');
+    }
+  }
+
+  private async clearMessage(inst: Instance): Promise<void> {
+    if (!inst.config[KEY.message]) return;
+    // PATCH merges keys; a key is removed with PUT of the full config
+    const fresh = await this.incus.getInstance(inst.project, inst.name);
+    if (!fresh) return;
+    const { [KEY.message]: _, ...config } = fresh.config;
+    await this.incus.putInstance(fresh.project, fresh.name, { config, devices: fresh.devices, profiles: fresh.profiles ?? [], ephemeral: false });
+  }
+
+  // ----------------------------------------------------------------------------------------------------------------- reconcile
+
+  /**
+   * Bring every rental to its desired state and announce what changed: finish deletes and starts that a restart interrupted, start
+   * machines the student switched off from inside, stop what should be suspended or ran past max_runtime_seconds. One broken rental
+   * never stops the pass; the first error is thrown at the end.
+   */
+  async reconcileOnce(): Promise<void> {
+    // Rows first: a rental created after this line is in neither list or only in the second, never wrongly missing.
+    const rows = await this.store.openRentals();
+    const instances = (await this.incus.listAllInstances()).filter((i) => i.config[KEY.rentalId]);
+    let failed: unknown;
+    const each = async (rentalId: string, fn: () => Promise<unknown>): Promise<void> => {
+      if (this.isBusy(rentalId)) return;
+      try {
+        await this.locked(rentalId, fn);
+      } catch (err) {
+        failed ??= err;
+        this.log.error({ err, rental_id: rentalId }, 'reconcile failed for one rental');
+      }
+    };
+    const present = new Set<string>();
+    for (const { project, name, config } of instances) {
+      const rentalId = config[KEY.rentalId]!;
+      present.add(rentalId);
+      // Read again under the lock: the list may be older than the last suspend.
+      await each(rentalId, async () => {
+        const inst = await this.incus.getInstance(project, name);
+        if (inst) await this.reconcile(inst, await this.store.rental(rentalId));
+      });
+    }
+    for (const row of rows) {
+      if (present.has(row.rental_id)) continue;
+      await each(row.rental_id, async () => {
+        if (row.deleting_at) await this.deleteNow(row.rental_id, row.owner_sub);
+        else if (row.state !== 'failed' && !await this.incus.findInstance(instanceName(row.rental_id))) await this.store.announce(row.rental_id, row.owner_sub, 'failed', row.state === 'pending' ? MSG.createFailed : MSG.gone);
+      });
+    }
+    if (failed) throw failed;
+  }
+
+  private async reconcile(inst: Instance, row: RentalRow | undefined): Promise<void> {
+    if (row?.deleting_at) {
+      await this.deleteNow(row.rental_id, row.owner_sub);
+      return;
+    }
+    if (!inst.config[KEY.message]) {
+      const ids = { rental_id: inst.config[KEY.rentalId], sub: inst.config[KEY.ownerSub] };
+      const max = (JSON.parse(inst.config[KEY.plan] ?? '{}') as Partial<Plan>).max_runtime_seconds;
+      if (inst.config[KEY.desired] === 'suspended') {
+        if (inst.status === 'Running') {
+          this.log.warn(ids, 'suspended rental was running; stopping it');
+          await this.stop(inst);
+        }
+      } else if (max && Date.now() - Date.parse(inst.config[KEY.startedAt]!) > max * 1000) {
+        this.log.info(ids, 'maximum runtime reached');
+        await this.suspendNow(inst);
+        return;
+      } else if (inst.status === 'Stopped') {
+        await this.start(inst, false);
+        return;
+      }
+    }
+    await this.installKey(inst);
+    await this.settle(inst);
+  }
+}

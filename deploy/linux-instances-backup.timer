@@ -1,0 +1,11 @@
+# If something copies the whole machine at night, let that run after this.
+[Unit]
+Description=Crispr linux-instances: nightly database dump
+
+[Timer]
+OnCalendar=*-*-* 02:30:00
+RandomizedDelaySec=300
+Persistent=true
+
+[Install]
+WantedBy=timers.target

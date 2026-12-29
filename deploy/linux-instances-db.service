@@ -1,0 +1,26 @@
+# PostgreSQL of linux-instances, reachable only from its own container network. Installed by deploy/release.sh.
+[Unit]
+Description=Crispr linux-instances database
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# Fixed addresses and no name service: the firewall of the machine answers no questions from containers.
+ExecStartPre=/usr/bin/podman network create --ignore --disable-dns --subnet 10.90.9.0/24 linux-instances
+ExecStart=/usr/bin/podman run --rm --replace --name linux-instances-db \
+  --network linux-instances:ip=10.90.9.2 \
+  --env-file /etc/crisper/linux-instances/db.env \
+  --volume linux-instances-db:/var/lib/postgresql/data \
+  --volume /etc/crisper/linux-instances/db-init.sh:/docker-entrypoint-initdb.d/10-init.sh:ro \
+  --user 70:70 --read-only --tmpfs /tmp:mode=1777 --tmpfs /run/postgresql:mode=1777 \
+  --cap-drop all --security-opt no-new-privileges --memory 512m --cpus 1 --pids-limit 200 --shm-size 128m --log-driver passthrough \
+  --health-cmd "pg_isready -q -U postgres" --health-interval 15s \
+  docker.io/library/postgres:17.12-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
+ExecStop=/usr/bin/podman stop --time 60 linux-instances-db
+TimeoutStartSec=300
+TimeoutStopSec=90
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

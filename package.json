@@ -1,0 +1,44 @@
+{
+  "name": "crispr-linux-instances",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "start": "node dist/server.js",
+    "bootstrap": "node dist/bootstrap.js",
+    "dev": "tsx watch src/server.ts",
+    "demo": "dev/test-pg.sh && tsx dev/demo.ts",
+    "test": "vitest run test/*.test.ts",
+    "test:broker": "vitest run --dir test/broker",
+    "test:live": "INCUS_LIVE=1 vitest run --no-file-parallelism --dir test/live",
+    "typecheck": "tsc --noEmit",
+    "migrate": "node dist/migrate.js"
+  },
+  "dependencies": {
+    "@aws-sdk/client-s3": "3.1189.0",
+    "@aws-sdk/lib-storage": "3.1189.0",
+    "amqplib": "2.4.4",
+    "fastify": "5.12.9",
+    "jose": "6.3.1",
+    "node-pg-migrate": "9.0.1",
+    "pg": "8.23.1",
+    "prom-client": "15.1.3",
+    "undici": "8.14.0"
+  },
+  "devDependencies": {
+    "@types/amqplib": "0.10.8",
+    "@types/node": "26.6.12",
+    "@types/pg": "8.23.1",
+    "ajv": "8.20.0",
+    "ajv-formats": "3.0.1",
+    "tsx": "4.23.15",
+    "typescript": "7.0.2",
+    "vitest": "5.1.2"
+  },
+  "description": "linux-instances: rental backend that gives students SSH-only Linux machines on Incus",
+  "license": "MIT"
+}

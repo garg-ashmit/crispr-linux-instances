@@ -1,0 +1,121 @@
+LINUX INSTANCES - RUNBOOK
+=========================
+WHAT THIS IS
+  The rental backend that gives students SSH-only Linux machines on Incus. TypeScript, Node 22.
+  No user interface and no public route: only the portal ("rental-service" here and in the settings) calls it. The calls: README.md.
+
+WHERE THINGS ARE
+  src/incus/policy.ts  EVERYTHING that decides what a student may do: limits, project restrictions, network rules, key check. Read this first.
+  src/rentals.ts       create, suspend, resume, delete, and the reconcile loop
+  src/store.ts         database: states, addresses, outbox, usage, exports; Leader = which copy runs the loops
+  src/usage.ts exports.ts bastion.ts loops.ts outbox.ts cloudinit.ts app.ts server.ts
+  src/bootstrap.ts     admin, once per host: student bridge, ACL, bastion
+  deploy/              install-host.sh, make-env.sh, release.sh, setup-students.sh: first installation, in this order
+                       set-env.sh, rotate-db.sh, backup.sh, restore.sh, build-images.sh: later;  walls.sh, host-setup.sh: network guard, kernel limits
+  test/                tests against a fake Incus and a real PostgreSQL;  test/live: isolation tests on a real Incus;  dev/rehearsal.mjs: everything below, tried
+
+HOW IT MAPS
+  owner_sub  -> Incus project s<owner_sub> (restricted, per-student totals)
+  rental_id  -> Incus instance r<rental_id>, both without hyphens (LVM name limit); its config user.crisper.* holds owner, plan, image, key and desired state
+  database   -> table rentals: last announced state, the fixed address, and the tombstone. Rows stay for ever: a deleted id never comes back.
+  Slow changes answer "pending" after 7 s (the core gives up at 10 s) and finish in the background.
+
+BACKGROUND LOOPS (one active copy, by a PostgreSQL session lock)
+  capacity 5 min      room on the host; removes the oldest day of snapshots when the pool is 85 % full
+  reconcile 30 s      finishes interrupted creates and deletes, restarts machines switched off from inside, stops suspended ones, max_runtime_seconds
+  metering 5 min      usage samples; reports machines that look like mining or scanning (log + rental_abuse_suspects). It never suspends by itself.
+  exports 5 s         one export at a time: Incus backup -> exports bucket -> backup removed. Kept 7 days.
+  outbox 1 s          rental.state_changed to RabbitMQ. We create nothing there and listen to nothing. When the broker or its exchange crisper.events is
+                      missing: wait 5 s, then twice as long each time, up to a minute; the events stay in the database.
+  bastion 10 s        key list of the jump host
+  housekeeping 1 h    old outbox rows, usage samples (90 days), expired exports
+  Alert on: loop_last_success_timestamp_seconds too old, loop_errors_total rising, outbox_oldest_age_seconds, rental_abuse_suspects > 0,
+  host_share above 0.9 (kind memory, storage, pool), and "STUDENT NETWORK STAYS BLOCKED" in journalctl -u crisper-walls.
+
+SECURITY MODEL
+  Machine   unprivileged container under AppArmor with its own host uid range, no nesting, no Incus socket; CPU, memory, process, disk and network limits.
+  Project   Incus itself refuses privileged machines, host paths, devices and raw config, whatever this service sends.
+  Network   one bridge, IPv4. No traffic between students, no spoofing, fixed addresses. Out: DNS and the public internet, minus every private
+            range, EXTRA_DENY_CIDRS and the mail ports (DENY_PORTS). In: nothing except SSH to the bastion.
+  Bastion   each key can open port 22 of that student's own running machines and nothing else: no shell, no other forwarding. sshd logs the time,
+            source address and key fingerprint; the same fingerprint is in our "rental create started" log line.
+  Uid range every machine has its own. The service creates one machine at a time and checks it. Never create machines by hand while it runs.
+  Kernel    containers share the host's kernel: install its security updates promptly and reboot.
+  Guard     crisper-walls: when something removes the network rules (a firewall reload does), it blocks the student network, restores the rules,
+            cuts connections opened meanwhile and unblocks. A machine without an address filter is cut off alone.
+  Shared    kernel limits, open connections (4000 per machine) and DNS questions (30 per second) are set by host-setup.sh, so that one student
+            cannot use up what all share.
+  Disk      each machine reads at most 50 MB and writes at most 30 MB per second (DISK_READ_LIMIT, DISK_WRITE_LIMIT). On turning disks many small
+            accesses hurt more than large ones: there a number of operations, such as 150iops, protects better. Incus 6.0 takes one of the two.
+            A change counts for new machines, and for others with their next change of plan.
+  Room      plans may promise 80 % of memory and of the pool, and there are at most MAX_MACHINES machines (15). Then the answer is "full".
+  Incus     whoever holds the socket is as good as root on the host. The Incus HTTPS API stays OFF.
+
+DEVELOP
+  npm ci;  dev/test-pg.sh (needed: without this database two test files fail);  npm test;  dev/test-pg.sh stop
+  npm run test:broker   our sender against a real RabbitMQ 4.4.2 with the rights of the shared one (needs podman)
+  On a broker of your own: AMQP_DECLARE=true makes the exchange. Refused outside ENV_NAME=dev.
+  A whole machine in a throw-away VM (plain qemu, no root; 4 GiB RAM, up to 30 GiB disk). The workflow "machine", started by hand, does the same:
+    dev/test-machine.sh create;  dev/test-machine.sh install;  dev/test-machine.sh rehearsal;  dev/test-machine.sh test;  dev/test-machine.sh destroy
+  Another image: LIVE_IMAGE=debian-12 dev/test-machine.sh test.   Abuse detection, 12 minutes: ABUSE=1 dev/test-machine.sh test abuse
+
+START FROM NOTHING   (every step is safe to repeat; about 15 minutes)
+  Needs: an empty Debian 13 machine, no Docker, no swap; an EMPTY second disk for the students' machines (here /dev/sdb); internet by 80 and 443.
+  1. Put the code there, from one commit. It must belong to root and be writable by root only:
+       git archive <commit> | ssh <machine> 'sudo mkdir -p /srv/apps/linux-instances && sudo tar -x --no-same-owner -C /srv/apps/linux-instances
+         && sudo chmod -R go-w /srv/apps/linux-instances'
+     Then on the machine:  cd /srv/apps/linux-instances
+  2. sudo deploy/install-host.sh /dev/sdb       packages, Incus, pool "students", kernel limits, guard, what its own firewall must let through.
+                                                No second disk: a size instead, such as 40GiB (a file on the system disk, slower).
+  3. sudo deploy/make-env.sh <address of this machine> localhost/linux-instances
+                                                asks for OIDC_ISSUER, OIDC_JWKS_URL, BASTION_HOST, EXTRA_DENY_CIDRS; makes all passwords and the certificate.
+                                                BASTION_HOST is what students type: the address that leads to port 2222 here, such as jump.example.org:2222.
+                                                EXTRA_DENY_CIDRS: public ranges students must not reach (your servers, a campus with public addresses). Private
+                                                ranges are always shut. Without this setting step 5 stops. Changed later, like DENY_PORTS: step 5 again.
+  4. sudo deploy/release.sh <commit> none       builds the image, starts database and service, sets the backup timer.
+  5. sudo deploy/setup-students.sh              student network, our images, jump host (port 2222).
+  6. Give /etc/crisper/linux-instances/tls/tls.crt (not the key) to rental-service: NODE_EXTRA_CA_CERTS there, address https://<this machine>:8443.
+  7. Events:  sudo deploy/set-env.sh AMQP_URL   (hidden). The user needs: configure nothing, write crisper.events with the key rental.state_changed, read nothing. Until then they wait in the database; rental-service also asks every minute.
+     Exports are OFF until these are set: S3_ENDPOINT, S3_ACCESS_KEY, S3_SECRET_KEY the same way. Until then they answer 501 "exports_off".
+     An export is first written to /var/lib/incus/backups: that disk needs as much free space as the biggest plan.
+  8. Proof before any student gets in: the live tests on this machine (test/live; how: dev/test-machine.sh, functions prepare and run_tests).
+
+SETTINGS   /etc/crisper/linux-instances/app.env, root only. All of them with example values: .env.example. Change one: sudo deploy/set-env.sh NAME
+  Outside ENV_NAME=dev the service refuses to start without TLS, https sign-in, jump host and own images, or with a development password.
+
+SECRETS          made by                         changed by
+  POSTGRES_PASSWORD, MIGRATE_PASSWORD, APP_PASSWORD, RO_PASSWORD (db.env), DATABASE_URL (app.env), DATABASE_MIGRATE_URL (migrate.env)
+                 make-env.sh                     sudo deploy/rotate-db.sh
+  tls/tls.key    make-env.sh, 825 days           delete tls/tls.*, make-env.sh again, systemctl restart linux-instances, give the new tls.crt to rental-service
+  AMQP_URL       whoever runs the broker         sudo deploy/set-env.sh AMQP_URL
+  S3_ACCESS_KEY, S3_SECRET_KEY   file storage    sudo deploy/set-env.sh ...
+  SSH host keys of jump host and machines: made at their first start. Copying a VM: delete the jump host and run setup-students.sh, or both share keys.
+
+RELEASE AND THE WAY BACK
+  sudo deploy/release.sh <new commit> <old commit>. Ends with 0 only when /readyz answers. A deploy agent can call it and go back when it fails.
+  By hand back: the same command with the old commit. Students' machines run on during both. Database changes only add, so the old version runs on
+  the new tables. IMAGE_REPO in image.env: localhost/linux-instances builds here, ghcr.io/<owner>/crispr-linux-instances pulls.
+  Monthly: sudo deploy/build-images.sh, so that new machines start with updates (existing ones update themselves).
+
+BACKUP AND RESTORE
+  Every night 02:30 into /var/backups/linux-instances, 7 days. By hand: sudo linux-instances-backup.   Restore: sudo deploy/restore.sh <dump> --yes
+  Only the database: usage, events, addresses, the list of rentals. Students' machines are NOT backed up; they are told so at login.
+  Lost machine: START FROM NOTHING, then restore the dump. Rentals whose machines are gone become "failed: no longer exists"; the core's DELETE clears them.
+  An older database: machines it does not know are adopted by the reconcile loop.
+
+WHAT WE STORE ABOUT PEOPLE
+  User id (no name, no mail), public SSH key, plan and usage per rental (usage 90 days, events 14 days, the bare list of rentals for good, so that a
+  deleted id never comes back). The jump host's log: time, source address, key fingerprint. Logs are kept 30 days.
+  One person: the core sends DELETE for each rental; machine, disk and snapshots go at once, finished exports after 7 days, log lines after 30.
+
+VIRTUAL MACHINES
+  Keep ALLOW_VMS=0. They need KVM and are not finished: their usage is not measured correctly yet.
+
+EMERGENCY
+  Events do not leave (outbox_oldest_age_seconds rises, loop "outbox" in the log): NOT_FOUND = the exchange is gone, ACCESS_REFUSED = our rights are.
+  Both are repaired at the broker, never with more rights than in step 7. No restart here; unsent events are never deleted.
+  One machine: suspend it in rental-service. Without the core, on the host: incus config set r<id> --project s<owner> user.crisper.desired=suspended
+  (the loop stops it within 30 s; stopping it by hand without this only restarts it).
+  Everything: systemctl stop linux-instances, then: incus stop --all --all-projects --force
+  Nobody can log in: journalctl -u crisper-walls, then  sudo crisper-walls check
+  Service does not start: journalctl -u linux-instances -n 50 (it names the wrong setting).
