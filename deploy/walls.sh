@@ -7,8 +7,8 @@
 # A single machine without its address filter (made by hand, say) is cut off alone.
 #   crisper-walls watch | check | restore
 # Two more things that only the host can do, for every container (Incus would need "raw.lxc" for them, which student projects must not have):
-# - memory.high below the memory limit: a machine that writes faster than its disk takes it fills its memory with waiting data. It is then
-#   slowed down; without this the kernel kills its first process.
+# - a limit in operations next to a disk limit in MB per second. (No memory.high here: a program that wants more memory than that is then not
+#   killed but slowed down without end, and the whole machine with it. Big files are held by vm.dirty_bytes, see host-setup.sh.)
 # - a machine whose first process is gone all the same, while Incus waits for it for ever: what is left of it is ended, so that it can be
 #   started or deleted again.
 # No pipefail: grep -q closes its pipe early.
@@ -19,8 +19,6 @@ BASTION="${BASTION:-bastion}"
 LIMIT=/etc/crisper/student-connections.nft
 HOST_RULES=/etc/nftables.conf
 CG="${CG:-/sys/fs/cgroup}"
-# Share of the memory limit where the brake starts.
-MEMORY_HIGH="${MEMORY_HIGH:-85}"
 # Operations per second next to a disk limit in MB per second. One operation is at most 64 KB on the thin pool.
 READ_OPS="${READ_OPS:-640}"
 WRITE_OPS="${WRITE_OPS:-400}"
@@ -157,14 +155,9 @@ check() {
   fi
 }
 
-brakes() {
-  local d max high dev line
+operations() {
+  local d dev line
   for d in "$CG"/lxc.payload.*/; do
-    max=$(cat "$d/memory.max" 2>/dev/null) || continue
-    if [[ "$max" =~ ^[0-9]+$ ]]; then
-      high=$((max / 100 * MEMORY_HIGH / 4096 * 4096))
-      [ "$(cat "$d/memory.high" 2>/dev/null)" = "$high" ] || echo "$high" > "$d/memory.high"
-    fi
     while read -r line; do
       dev=${line%% *}
       if [[ "$line" =~ wbps=[0-9] && "$line" == *wiops=max* ]]; then echo "$dev wiops=$WRITE_OPS" > "$d/io.max"; fi
@@ -204,7 +197,7 @@ rescue() {
   done 3>&2 2>/dev/null
 }
 
-machines() { brakes; rescue; }
+machines() { operations; rescue; }
 
 case "${1:-}" in
   check) check; machines ;;

@@ -6,6 +6,7 @@
 import { mkdtemp, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { zstdDecompressSync } from 'node:zlib';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { Bastion } from '../../src/bastion.js';
 import { Exports, type ObjectStore } from '../../src/exports.js';
@@ -230,13 +231,16 @@ describe.skipIf(!live)('isolation (live Incus)', { timeout: 60_000 }, () => {
     }, 60_000);
 
     it('an export is a complete archive and leaves nothing on the host', async () => {
+      await sh(b, 'echo mine > $HOME/in-the-copy');
       const got: Buffer[] = [];
       const objects: ObjectStore = { put: async (_k, s) => { for await (const c of s) got.push(c as Buffer); }, delete: async () => undefined };
       const exports = new Exports(incus, lab.store, lab.rentals, objects, 'test', log);
       const x = await exports.start(b.id);
       await exports.step();
       expect((await exports.get(b.id, x.id)).state).toBe('ready');
-      expect(Buffer.concat(got).subarray(0, 2).toString('hex')).toBe('1f8b');
+      const tar = zstdDecompressSync(Buffer.concat(got)).toString('latin1');
+      for (const name of ['student/in-the-copy', 'machine/packages.txt']) expect(tar.includes(name), name).toBe(true);
+      expect((await sh(b, 'sudo ls -A /var/tmp')).out).not.toContain('crisper-copy');
       expect((await incus.call<string[]>('GET', `/1.0/instances/${instanceName(b.id)}/backups?project=${projectName(b.owner)}`)).metadata ?? []).toEqual([]);
     }, 600_000);
 

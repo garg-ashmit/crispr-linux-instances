@@ -61,10 +61,10 @@ SECURITY MODEL
             cannot use up what all share.
   Disk      each machine reads 40 MB and writes 20 MB per second (DISK_READ_LIMIT, DISK_WRITE_LIMIT). Incus 6.0 takes a speed or operations, not
             both; for a speed crisper-walls adds 640 reads and 400 writes per second. "100iops" alone makes large files slow: 7 MB per second.
-  Memory    crisper-walls puts a brake (memory.high) at 85 % of each limit, and host-setup.sh keeps little unwritten data. Without them a big file on
-            a limited disk fills the memory and the kernel kills the machine. If its first process dies all the same and Incus waits for it for
+  Memory    a program that wants more than the plan has is killed, the machine goes on. host-setup.sh keeps little unwritten data (vm.dirty_bytes):
+            without that a big file on a limited disk fills the memory and the kernel kills the machine. Do not set memory.high: a program that wants
+            more then freezes the whole machine. If its first process dies all the same and Incus waits for it for
             ever, crisper-walls ends the rest after two minutes and the loop starts the machine again.
-            A change counts for new machines, and for others with their next change of plan.
   Room      plans may promise 80 % of memory and of the pool, at most MAX_MACHINES machines run (15) and MAX_RENTED exist (twice that). Then the answer is "full".
   Incus     whoever holds the socket is as good as root on the host. The Incus HTTPS API stays OFF.
 
