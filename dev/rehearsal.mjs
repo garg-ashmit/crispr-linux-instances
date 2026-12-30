@@ -55,6 +55,19 @@ const MQ = 'li-rehearsal-mq';
 const box = (...a) => execFileSync(engine, a, { encoding: 'utf8' });
 const mqPassword = randomUUID();
 const got = [];
+let conn;
+let over = false;
+const connect = async () => { const c = await amqp.connect(`amqp://core:${mqPassword}@127.0.0.1:22872/`); c.on('error', () => undefined); return c; };
+/**
+ * Listens as the core does, and comes back whenever the connection ends: the broker is switched off below, and it drops a client that is
+ * silent for three minutes, as this script is while it waits for a release. Events wait in the queue meanwhile.
+ */
+async function hear() {
+  conn = (await until('login at the broker', connect, 900)).last;
+  conn.on('close', () => { conn = undefined; if (!over) hear().catch(() => undefined); });
+  const ch = await conn.createChannel();
+  await ch.consume('core.test', (m) => { got.push(JSON.parse(m.content)); ch.ack(m); });
+}
 async function broker() {
   spawnSync(engine, ['rm', '-f', MQ]);
   box('run', '-d', '--name', MQ, '--memory', '768m', '--ulimit', 'nofile=4096:4096', '-p', '127.0.0.1:22872:5672', 'docker.io/library/rabbitmq:4.4.2-alpine@sha256:8080b109cf21c965a4bc0015e93b1b64c07f435b1586a959990f7de742934b43');
@@ -63,15 +76,14 @@ async function broker() {
   ctl('add_user', 'core', mqPassword); ctl('set_permissions', 'core', '.*', '.*', '.*');
   ctl('add_user', 'linux-instances', mqPassword);
   ctl('set_permissions', 'linux-instances', '^$', '^crisper\\.events$', '^$');
-  const conn = await until('login at the broker', () => amqp.connect(`amqp://core:${mqPassword}@127.0.0.1:22872/`));
-  conn.last.on('error', () => undefined); // it is switched off below
-  const ch = await conn.last.createChannel();
+  const first = (await until('login at the broker', connect)).last;
+  const ch = await first.createChannel();
   await ch.assertExchange('crisper.events', 'topic', { durable: true });
   ctl('set_topic_permissions', 'linux-instances', 'crisper.events', '^rental\\.state_changed$', '^$');
   const q = await ch.assertQueue('core.test', { durable: true });
   await ch.bindQueue(q.queue, 'crisper.events', 'rental.state_changed');
-  await ch.consume(q.queue, (m) => { got.push(JSON.parse(m.content)); ch.ack(m); });
-  return conn.last;
+  await first.close();
+  await hear();
 }
 const event = (id, state, seconds = 60) => until(`event ${state}`, () => got.find((e) => e.data.rental_id === id && e.data.state === state), seconds);
 
@@ -89,7 +101,6 @@ const body = (over = {}) => ({ owner_sub: randomUUID(), plan: { cpu_millicores: 
 const state = async (id) => (await api('GET', `/v1/rentals/${id}`)).json;
 const running = async (id, seconds) => (await until(`machine ${id}`, async () => { const r = await state(id); return r.state === 'running' && r; }, seconds)).last;
 
-let conn;
 try {
   console.log('--- the API');
   await ready(60);
@@ -100,7 +111,7 @@ try {
   ok('only rental-service with the right token gets in', codes.join() === '401,401,401,403,403,404', codes.join());
 
   console.log('--- broker switched on later, with its least rights');
-  conn = await broker();
+  await broker();
   must(`${APP} deploy/set-env.sh AMQP_URL`, `amqp://linux-instances:${mqPassword}@10.214.0.2:22872/\n`);
   await ready(60);
   ok('a wrong setting is refused and changes nothing', vm(`${APP} deploy/set-env.sh OIDC_ISSUER`, 'http://mock-oidc:8180\n').code !== 0 && (await api('GET', '/readyz', undefined, '')).status === 200);
@@ -133,12 +144,6 @@ try {
   await until('failed', async () => (await state(lost)).state === 'failed', 90);
   ok('broker away: the service goes on, events wait', Number(sql('SELECT count(*) FROM outbox WHERE sent_at IS NULL')) > 0);
   box('start', MQ);
-  conn = undefined;
-  await until('RabbitMQ', () => spawnSync(engine, ['exec', '-u', 'rabbitmq', MQ, 'rabbitmq-diagnostics', '-q', 'check_port_connectivity']).status === 0);
-  const c2 = (await until('login at the broker', () => amqp.connect(`amqp://core:${mqPassword}@127.0.0.1:22872/`))).last;
-  conn = c2;
-  const ch = await c2.createChannel();
-  await ch.consume('core.test', (x) => { got.push(JSON.parse(x.content)); ch.ack(x); });
   const e = await event(lost, 'failed', 120); // it may be in its longest pause
   ok('a lost machine is reported as failed, after the broker is back', true, e.last.data.reason);
   const conns = box('exec', '-u', 'rabbitmq', MQ, 'rabbitmqctl', '-q', 'list_connections', 'user').split('\n').filter((l) => l.trim() === 'linux-instances').length;
@@ -222,6 +227,7 @@ try {
   ok(`stopped: ${e.message}`, false);
   console.log(vm('sudo journalctl -u linux-instances -u linux-instances-db -u crisper-walls -n 200 --no-pager -o cat | grep -vE " (container|image|network|volume) " | tail -60').out);
 } finally {
+  over = true;
   await conn?.close().catch(() => undefined);
   spawnSync(engine, ['rm', '-f', MQ]);
   idp.close();

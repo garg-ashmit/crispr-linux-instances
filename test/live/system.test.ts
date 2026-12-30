@@ -5,9 +5,9 @@
 import { mkdtemp, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { Bastion } from '../../src/bastion.js';
-import { instanceName } from '../../src/incus/policy.js';
+import { instanceName, projectName } from '../../src/incus/policy.js';
 import { SYSTEMS } from '../../src/systems.js';
 import { IMAGE, type Lab, type Machine, cfg, incus, ioMax, live, run, sh, startLab } from './lab.js';
 import { plan } from '../helpers.js';
@@ -53,6 +53,15 @@ describe.skipIf(!live || !cfg.bastionInstance)(`${IMAGE} (live Incus)`, { timeou
     await new Bastion(incus, cfg.bastionInstance!).sync();
   }, 900_000);
   afterAll(() => lab.close(), 300_000);
+  // The machine is gone after the run: what a failed test needs for an explanation must be printed now.
+  afterEach(async (t) => {
+    if (t.task.result?.state !== 'fail' || !a) return;
+    const host = async (cmd: string, args: string[]) => run(cmd, args, { timeout: 30_000 }).then((r) => r.stdout + r.stderr, (e: Error) => String(e));
+    console.log(`--- ${IMAGE}, after "${t.task.name}"`);
+    console.log((await host('incus', ['info', '--show-log', '--project', projectName(a.owner), instanceName(a.id)])).slice(-3500));
+    console.log((await sh(a, 'export PATH=$PATH:/usr/sbin:/sbin; ip addr show eth0; (ss -ltn || netstat -ltn) 2>/dev/null; ps -ef 2>/dev/null | tail -40; df -m /; sudo sh -c "tail -n 30 /var/log/messages 2>/dev/null; journalctl -n 40 --no-pager 2>/dev/null"', 40_000)).out.slice(-7000));
+    console.log((await host('dmesg', ['-T'])).split('\n').filter((l) => !/audit/.test(l)).slice(-25).join('\n'));
+  }, 180_000);
 
   it('starts cleanly, says what it must say, and nobody else gets in', async () => {
     const image = (await run('incus', ['image', 'list', cfg.images[IMAGE]!.alias, '-f', 'csv', '-c', 's'])).stdout.trim();
@@ -79,7 +88,7 @@ describe.skipIf(!live || !cfg.bastionInstance)(`${IMAGE} (live Incus)`, { timeou
   }, 960_000);
 
   it('updates itself, or says that it does not', async () => {
-    const on = await sh(a, 'if [ -d /run/systemd/system ]; then systemctl is-enabled apt-daily-upgrade.timer dnf-automatic.timer dnf5-automatic.timer 2>/dev/null; dpkg -s unattended-upgrades 2>/dev/null | grep ^Status; else rc-service crond status; ls /etc/periodic/daily/updates; fi');
+    const on = await sh(a, 'if [ -d /run/systemd/system ]; then for t in apt-daily-upgrade dnf-automatic dnf5-automatic; do systemctl is-enabled $t.timer 2>/dev/null; done; dpkg -s unattended-upgrades 2>/dev/null | grep ^Status; else rc-service crond status; ls /etc/periodic/daily/updates; fi');
     if (system.login) expect(on.out).not.toMatch(/install ok|dnf/);
     else expect(on.out).toMatch(/^enabled$|install ok|started[^]*updates/m);
   });
@@ -98,7 +107,9 @@ describe.skipIf(!live || !cfg.bastionInstance)(`${IMAGE} (live Incus)`, { timeou
   it('the limits, and root inside is not root outside', async () => {
     expect((await sh(a, 'cat /sys/fs/cgroup/cpu.max /sys/fs/cgroup/memory.max /sys/fs/cgroup/pids.max')).out.trim().split('\n')).toEqual(['50000 100000', String(1024 ** 3), '512']);
     expect((await sh(a, 'cat /sys/fs/cgroup/io.max')).out).toMatch(ioMax());
-    const full = await sh(a, 'dd if=/dev/zero of=$HOME/fill bs=1M count=7000', 400_000);
+    // Asks for the space without writing it: at the disk speed of one machine, writing takes ten minutes (next test).
+    const full = await sh(a, 'fallocate -l 7516192768 $HOME/fill');
+    expect(full.code).not.toBe(0);
     expect(full.out).toMatch(/No space left|quota/i);
     await sh(a, 'rm -f $HOME/fill');
     expect((await sh(a, 'head -c 3G /dev/zero | tail > /dev/null', 120_000)).code).not.toBe(0);
@@ -109,6 +120,16 @@ describe.skipIf(!live || !cfg.bastionInstance)(`${IMAGE} (live Incus)`, { timeou
     expect((await sh(a, 'ls /dev/incus/sock')).code).not.toBe(0);
     expect((await sh(a, 'sudo sh -c "echo b > /proc/sysrq-trigger"')).code).not.toBe(0);
   }, 600_000);
+
+  // Long, so only on the default system and on the one that did not survive it once.
+  it.skipIf(!['ubuntu-24.04', 'debian-12'].includes(IMAGE))('writes without a pause until its disk is full, and lives', async () => {
+    const t = Date.now();
+    const full = await sh(a, 'dd if=/dev/zero of=$HOME/fill bs=1M', 1_200_000);
+    const mb = Number((await sh(a, 'stat -c %s $HOME/fill')).out) / 1e6;
+    console.log(`${IMAGE}: wrote ${Math.round(mb)} MB in one go, ${(mb / ((Date.now() - t) / 1000)).toFixed(1)} MB per second`);
+    expect(full.out).toMatch(/No space left|quota/i);
+    expect((await sh(a, 'rm -f $HOME/fill; echo alive')).out.trim()).toBe('alive');
+  }, 1_300_000);
 
   it('no two machines share SSH host keys, a machine id or a secret key of the package manager', async () => {
     for (const f of ['/etc/ssh/ssh_host_ed25519_key.pub', ...(IMAGE.startsWith('alpine') ? [] : ['/etc/machine-id']), ...(IMAGE === 'archlinux' ? ['/etc/pacman.d/gnupg/pubring.gpg'] : [])]) {
@@ -126,7 +147,9 @@ describe.skipIf(!live || !cfg.bastionInstance)(`${IMAGE} (live Incus)`, { timeou
     await new Bastion(incus, cfg.bastionInstance!).sync();
     expect((await login('true')).code).not.toBe(0);
     expect((await login('hostname; sudo id -u', 'new')).out).toBe(`${instanceName(a.id)}\n0\n`);
-    expect((await lab.rentals.restart(a.id)).state).toBe('running');
+    // The answer comes after 10 seconds at the latest; a slow machine is "pending" until then.
+    expect(['running', 'pending']).toContain((await lab.rentals.restart(a.id)).state);
+    await until('running after the restart', async () => (await lab.rentals.get(a.id)).state === 'running');
     await until('login after the restart', async () => (await login('sudo id -u', 'new')).out === '0\n');
     await sh(a, 'cloud-init status --wait >/dev/null || true', 300_000);
     expect((await login('true', 'new')).code).toBe(0);
@@ -136,10 +159,21 @@ describe.skipIf(!live || !cfg.bastionInstance)(`${IMAGE} (live Incus)`, { timeou
     expect((await sh(a, 'cat /sys/fs/cgroup/io.max')).out).toMatch(ioMax());
   }, 500_000);
 
-  it('is gone after a delete', async () => {
+  it('is gone after a delete, also while it writes', async () => {
+    await sh(a, 'nohup dd if=/dev/zero of=$HOME/fill bs=1M >/dev/null 2>&1 &');
+    await wait(30_000);
+    const t = Date.now();
     await lab.rentals.delete(a.id);
-    while (lab.rentals.background.size) await Promise.all([...lab.rentals.background]);
-    expect((await lab.rentals.get(a.id)).state).toBe('deleted');
+    // What the service does: if Incus is not done in time, the loop tries again.
+    let passes = 0;
+    await until('deleted', async () => {
+      while (lab.rentals.background.size) await Promise.all([...lab.rentals.background]);
+      if ((await lab.rentals.get(a.id)).state === 'deleted') return true;
+      passes++;
+      await lab.rentals.reconcileOnce().catch(() => undefined);
+      return false;
+    }, 60);
+    console.log(`${IMAGE}: deleted while writing after ${Math.round((Date.now() - t) / 1000)} s, ${passes} more passes of the loop`);
     expect(await incus.findInstance(instanceName(a.id))).toBeNull();
-  });
+  }, 900_000);
 });

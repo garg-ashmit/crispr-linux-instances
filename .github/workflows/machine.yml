@@ -5,6 +5,10 @@
 name: machine
 on:
   workflow_dispatch:
+    inputs:
+      systems:
+        description: Only the tests of these systems, such as "debian-12 kali". Empty - everything.
+        default: ''
 permissions:
   contents: read
 concurrency:
@@ -31,10 +35,15 @@ jobs:
       - run: dev/test-machine.sh create
       - id: install
         run: dev/test-machine.sh install
-      - run: dev/test-machine.sh rehearsal
-      - run: dev/test-machine.sh test
-      # Also when a test before it failed: the job is red then anyway, and one run shows everything.
+      - if: inputs.systems == ''
+        run: dev/test-machine.sh rehearsal
+      # The walls also when the rehearsal failed, and the systems when either did: the job is red then anyway, and one run shows everything.
+      - if: ${{ !cancelled() && steps.install.outcome == 'success' && inputs.systems == '' }}
+        run: dev/test-machine.sh test
       - if: ${{ !cancelled() && steps.install.outcome == 'success' }}
-        run: dev/test-machine.sh systems
+        env: { ONLY: '${{ inputs.systems }}' }
+        run: |
+          # shellcheck disable=SC2086
+          dev/test-machine.sh systems $ONLY
       - if: failure()
         run: dev/test-machine.sh ssh 'sudo journalctl -u linux-instances -u linux-instances-db -u crisper-walls -u incus -n 150 --no-pager -o short-iso; sudo nft list ruleset | head -150; free -m; df -h'
