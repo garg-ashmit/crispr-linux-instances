@@ -29,9 +29,12 @@ jobs:
           { echo "MEMORY=$MEMORY"; echo "CPUS=$(nproc)"; echo "CONTAINER_ENGINE=docker"; } >> "$GITHUB_ENV"
           nproc; free -m; df -h /
       - run: dev/test-machine.sh create
-      - run: dev/test-machine.sh install
+      - id: install
+        run: dev/test-machine.sh install
       - run: dev/test-machine.sh rehearsal
       - run: dev/test-machine.sh test
-      - run: dev/test-machine.sh systems
+      # Also when a test before it failed: the job is red then anyway, and one run shows everything.
+      - if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: dev/test-machine.sh systems
       - if: failure()
         run: dev/test-machine.sh ssh 'sudo journalctl -u linux-instances -u linux-instances-db -u crisper-walls -u incus -n 150 --no-pager -o short-iso; sudo nft list ruleset | head -150; free -m; df -h'

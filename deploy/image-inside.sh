@@ -4,6 +4,8 @@
 # Rolling systems (Arch, Tumbleweed, Kali) get no automatic updates: a big change could break a machine while nobody looks. They say so at login.
 set -eu
 . /etc/os-release
+# In an image without an SSH server, cloud-init has written an sshd_config of one line by now. The package would keep it and not bring its own.
+[ -x /usr/sbin/sshd ] || [ -x /usr/bin/sshd ] || rm -f /etc/ssh/sshd_config
 ssh=sshd
 case "$ID" in
   debian | ubuntu | kali)
@@ -53,7 +55,7 @@ if [ "$ID" = alpine ]; then rc-update -q add sshd default; else systemctl enable
 # Our rules for SSH come as a file in this directory. A system that does not read it would let more in than we think.
 mkdir -p /etc/ssh/sshd_config.d
 for f in /etc/ssh/sshd_config /usr/etc/ssh/sshd_config; do [ ! -f "$f" ] || { conf=$f; break; }; done
-grep -qiE '^[[:space:]]*Include[[:space:]].*/etc/ssh/sshd_config\.d/\*\.conf' "$conf" || { echo "$conf does not read /etc/ssh/sshd_config.d" >&2; exit 1; }
+grep -qiE '^[[:space:]]*Include[[:space:]].*/etc/ssh/sshd_config\.d/\*\.conf' "$conf" || { echo "$conf does not read /etc/ssh/sshd_config.d; it says:" >&2; head -40 "$conf" >&2; exit 1; }
 
 # Nothing that must be unique may be shared: SSH host keys, machine id, cloud-init state.
 rm -f /etc/ssh/ssh_host_*

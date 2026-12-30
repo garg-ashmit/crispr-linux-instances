@@ -2,6 +2,7 @@
 # Student network, our own machine images and the jump host, as root, once after the first release.sh. Safe to repeat; also after changing
 # EXTRA_DENY_CIDRS, DENY_PORTS, STUDENT_GATEWAY or IMAGES (new systems are built then). 2 to 5 minutes for each new system, most of it downloads.
 #   deploy/setup-students.sh [port of the jump host on this machine, default 2222]
+# Ends with 3 when all is ready but some image.
 set -euo pipefail
 PORT="${1:-2222}"
 [ "$(id -u)" = 0 ] || { echo "run as root" >&2; exit 1; }
@@ -22,5 +23,5 @@ failed=0
 have debian-12 || { echo "without the image debian-12 there is no jump host" >&2; exit 1; }
 bootstrap
 systemctl restart crisper-walls
-[ "$failed" = 0 ] || { echo "network and jump host are ready, but not every image; those are not offered. Try again: deploy/build-images.sh <system>" >&2; exit 1; }
+[ "$failed" = 0 ] || { echo "network and jump host are ready, but not every image; those are not offered. Try again: deploy/build-images.sh <system>" >&2; exit 3; }
 echo "students' network, images and jump host ready"
