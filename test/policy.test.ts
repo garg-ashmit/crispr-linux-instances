@@ -3,6 +3,7 @@ import {
   NON_PUBLIC_V4, PolicyError, aclRules, addressPlan, checkDenyPorts, checkPlan, checkSpec, checkSshKey, complementV4, instanceConfig, instanceDevices, instanceName, projectConfig, projectName,
 } from '../src/incus/policy.js';
 import { userData } from '../src/cloudinit.js';
+import { SYSTEMS } from '../src/systems.js';
 import { plan, rsaKey, sshKey } from './helpers.js';
 
 const ceiling = { cpuMillicores: 4000, memoryMib: 8192, storageGib: 50, maxProcesses: 2000, egressMbps: 100 };
@@ -102,13 +103,42 @@ describe('ssh key', () => {
 
   it('cloud-init is JSON after the header and carries only the key', () => {
     const k = checkSshKey(sshKey());
-    const ud = userData(k);
+    const ud = userData(k, 'ubuntu-24.04');
     expect(ud.startsWith('#cloud-config\n')).toBe(true);
     const doc = JSON.parse(ud.slice('#cloud-config\n'.length));
     expect(doc.write_files.filter((f: { content: string }) => f.content.includes(k.split(' ')[1]!))).toMatchObject([{ path: '/etc/ssh/crisper_keys', content: `${k}\n` }]);
     expect(doc.write_files.find((f: { path: string }) => f.path === '/etc/motd').content).toContain('This machine is not backed up. Keep a copy in git or on your own computer.');
     expect(doc.ssh_pwauth).toBe(false);
     expect(doc.users[0].lock_passwd).toBe(true);
+  });
+});
+
+describe('operating systems', () => {
+  const doc = (id: string) => JSON.parse(userData(checkSshKey(sshKey()), id).slice('#cloud-config\n'.length));
+
+  it.each(Object.entries(SYSTEMS))('%s: fits the contract, and nobody gets in without a key', (id, s) => {
+    expect(id).toMatch(/^[a-z0-9][a-z0-9.-]{1,39}$/);
+    expect(s.name.length).toBeLessThanOrEqual(60);
+    expect(s.note.length).toBeLessThanOrEqual(200);
+    const d = doc(id);
+    expect(d.write_files[0]).toMatchObject({ path: '/etc/ssh/sshd_config.d/10-crisper.conf', content: doc('ubuntu-24.04').write_files[0].content });
+    expect(d.write_files.map((f: { path: string }) => f.path)).toContain('/etc/ssh/crisper_keys');
+    expect(d).toMatchObject({ disable_root: true, ssh_pwauth: false });
+    expect(d.users).toHaveLength(1);
+    // "*" is what no password can ever match.
+    expect(d.users[0].lock_passwd === true || d.users[0].passwd === '*').toBe(true);
+    expect(d.write_files.find((f: { path: string }) => f.path === '/etc/motd').content).toContain('This machine is not backed up.');
+  });
+
+  it('says what is different: groups, services, updates, and the rules for Kali', () => {
+    expect(doc('fedora-44')).toMatchObject({ users: [{ groups: ['wheel'] }], runcmd: [['systemctl', 'enable', '--now', 'sshd'], ['systemctl', 'restart', 'sshd']] });
+    expect(doc('fedora-44').packages).toBeUndefined();
+    expect(doc('alpine-3.23').runcmd).toEqual([['rc-update', 'add', 'sshd', 'default'], ['rc-service', 'sshd', 'restart']]);
+    expect(doc('archlinux').runcmd).toContainEqual(['pacman-key', '--init']);
+    expect(JSON.stringify(doc('debian-13'))).toContain('Unattended-Upgrade');
+    expect(JSON.stringify(doc('kali'))).not.toContain('Unattended-Upgrade');
+    expect(SYSTEMS.kali!.note).toContain('Scanning or attacking others is forbidden and is reported.');
+    expect(doc('kali').write_files.find((f: { path: string }) => f.path === '/etc/motd').content).toContain('Scanning or attacking others is forbidden');
   });
 });
 
@@ -146,8 +176,9 @@ describe('plan', () => {
     expect(checkPlan(plan({ cpu_millicores: 1000, extra: { instance_type: 'vm' } }), ceiling, true).extra?.instance_type).toBe('vm');
   });
 
-  it('spec only accepts configured images', () => {
-    expect(() => checkSpec({ image: 'windows', ssh_public_key: sshKey() }, { 'ubuntu-24.04': {} })).toThrow(/spec.image/);
+  it('spec only accepts image ids', () => {
+    expect(checkSpec({ image: 'kali', ssh_public_key: sshKey() }).image).toBe('kali');
+    for (const image of ['Kali', 'a', '../kali', 'x'.repeat(41), undefined]) expect(() => checkSpec({ image, ssh_public_key: sshKey() })).toThrow(/spec.image/);
   });
 });
 

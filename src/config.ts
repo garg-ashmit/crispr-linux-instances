@@ -1,3 +1,4 @@
+import { SYSTEMS } from './systems.js';
 import type { PlanCeiling, ProjectLimits } from './incus/policy.js';
 
 export interface Config {
@@ -36,7 +37,7 @@ export interface Config {
   storagePool: string;
   /** Address and size of the student bridge, e.g. 10.210.0.1/22. */
   gatewayCidr: string;
-  /** Image name in spec.image -> Incus image source. */
+  /** The systems students may choose: id from systems.ts (spec.image) -> Incus image source. */
   images: Record<string, ImageSource>;
   projectLimits: ProjectLimits;
   planCeiling: PlanCeiling;
@@ -70,7 +71,7 @@ export interface AbuseSettings {
   hours: number;
   /** Share of the plan's CPU used over the whole window. */
   cpuShare: number;
-  /** Packets per second sent on average, with few answers. */
+  /** Packets per second sent on average, with few answers. Low on purpose: with half a slow CPU a scanner sends only about 80. */
   packetsPerSecond: number;
 }
 
@@ -123,7 +124,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   const issuer = need(env, 'OIDC_ISSUER').replace(/\/$/, '');
   const jwks = json<{ keys: object[] } | undefined>(env, 'OIDC_JWKS', undefined);
   const images = json(env, 'IMAGES', DEFAULT_IMAGES);
-  for (const name of Object.keys(images)) if (!/^[a-z0-9][a-z0-9.-]{1,40}$/.test(name)) throw new Error(`IMAGES: bad image name ${name}`);
+  for (const name of Object.keys(images)) if (!Object.hasOwn(SYSTEMS, name)) throw new Error(`IMAGES: unknown system ${name}; known: ${Object.keys(SYSTEMS).join(', ')}`);
   const envName = env.ENV_NAME || 'production';
   if (envName !== 'dev') {
     // Nothing made for development may run where students are.
@@ -155,7 +156,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
         }
       : undefined,
     usage: { intervalSeconds: num(env, 'USAGE_INTERVAL_SECONDS', 300), retentionDays: Math.max(90, num(env, 'USAGE_RETENTION_DAYS', 90)) },
-    abuse: { hours: num(env, 'ABUSE_HOURS', 6), cpuShare: num(env, 'ABUSE_CPU_SHARE', 0.9), packetsPerSecond: num(env, 'ABUSE_PACKETS_PER_SECOND', 100) },
+    abuse: { hours: num(env, 'ABUSE_HOURS', 6), cpuShare: num(env, 'ABUSE_CPU_SHARE', 0.9), packetsPerSecond: num(env, 'ABUSE_PACKETS_PER_SECOND', 40) },
     answerMs: num(env, 'ANSWER_MS', 7000),
     logLevel: env.LOG_LEVEL ?? 'info',
     incusSocket: env.INCUS_SOCKET ?? '/var/lib/incus/unix.socket',
@@ -173,8 +174,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     capacity: { memoryShare: num(env, 'HOST_MEMORY_SHARE', 0.8), storageShare: num(env, 'HOST_STORAGE_SHARE', 0.8), poolAlarm: num(env, 'POOL_ALARM', 0.85), maxMachines: num(env, 'MAX_MACHINES', 15) },
     snapshotSchedule: env.SNAPSHOT_SCHEDULE ?? '@daily',
     snapshotExpiry: env.SNAPSHOT_EXPIRY ?? '5d',
-    diskRead: speed(env, 'DISK_READ_LIMIT', '50MB'),
-    diskWrite: speed(env, 'DISK_WRITE_LIMIT', '30MB'),
+    diskRead: speed(env, 'DISK_READ_LIMIT', '150iops'),
+    diskWrite: speed(env, 'DISK_WRITE_LIMIT', '100iops'),
     bastionHost: env.BASTION_HOST ?? 'bastion.invalid',
     bastionUser: env.BASTION_USER ?? 'jump',
     bastionInstance: env.BASTION_INSTANCE || undefined,

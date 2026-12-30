@@ -7,6 +7,7 @@
 #   dev/test-machine.sh rehearsal  check the installed service from outside, break it and repair it (dev/rehearsal.mjs)
 #   dev/test-machine.sh test       copy this folder in and run the live isolation tests (or only the files named after it)
 #                             LIVE_IMAGE=debian-12, ABUSE=1 the 12 minute abuse test, LOAD=<machines>, LIVE_LOG=1
+#   dev/test-machine.sh systems [id ...]   the tests of one machine for each operating system, one after the other, and a table at the end
 #   dev/test-machine.sh ssh        log in
 #   dev/test-machine.sh stop       switch it off          dev/test-machine.sh destroy    ... and delete its disks
 # Only one virtual machine at a time is meant to run: create refuses a second one.
@@ -119,7 +120,7 @@ prepare() {
 }
 
 ENVS() {
-  local images='{"ubuntu-24.04":{"alias":"crisper/ubuntu-24.04"},"debian-12":{"alias":"crisper/debian-12"}}'
+  local images; images=$(vm "sudo sed -n 's/^IMAGES=//p' /etc/crisper/linux-instances/app.env")
   echo "NO_COLOR=1 HOST_STORAGE_SHARE=3 BASTION_INSTANCE=bastion HOST_MGMT_IP=$ADDR TEST_PG_URL=postgres://postgres:test@10.90.9.9:5432/postgres LIVE_IMAGE=${LIVE_IMAGE:-ubuntu-24.04} LIVE_LOG=${LIVE_LOG:-0} IMAGES=${images@Q}"
 }
 
@@ -129,6 +130,23 @@ run_tests() {
   vm "cd linux-instances && sudo env PATH=\"\$PATH\" $(ENVS) FLOOD_NET=25.1 INCUS_LIVE=1 ABUSE=${ABUSE:-0} LOAD=${LOAD:-12} npm run test:live -- ${*@Q}" || code=$?
   up; vm 'sudo systemctl start linux-instances'
   return $code
+}
+
+systems() {
+  prepare
+  local all=("$@") s log; log=$(mktemp)
+  [ $# -gt 0 ] || mapfile -t all < <(vm "sudo sed -n 's/^IMAGES=//p' /etc/crisper/linux-instances/app.env | jq -r 'keys_unsorted[]'")
+  [ ${#all[@]} -gt 0 ] || { echo "no systems in IMAGES" >&2; exit 1; }
+  local table=() bad=0 r
+  for s in "${all[@]}"; do
+    echo "== $s"
+    r=passed; vm "cd linux-instances && sudo env PATH=\"\$PATH\" $(LIVE_IMAGE=$s ENVS) INCUS_LIVE=1 npm run test:live -- system" 2>&1 | tee "$log" || { r=FAILED; bad=1; }
+    grep -q "^SYSTEM $s |" "$log" || { r=FAILED; bad=1; }
+    table+=("$r | $(grep -m1 "^SYSTEM $s |" "$log" || echo "SYSTEM $s | did not start")")
+  done
+  up; vm 'sudo systemctl start linux-instances'
+  echo; printf '%s\n' "${table[@]}"
+  return $bad
 }
 
 stop() {
@@ -147,6 +165,7 @@ destroy() {
 case ${1:-} in
   create|install|rehearsal|stop|destroy) "$1" ;;
   test) shift; run_tests "$@" ;;
+  systems) shift; systems "$@" ;;
   ssh) shift; vm "$@" ;;
-  *) sed -n '2,16p' "$0"; exit 1 ;;
+  *) sed -n '2,17p' "$0"; exit 1 ;;
 esac

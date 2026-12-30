@@ -31,7 +31,7 @@ npm run demo              # rent, look, stop, start, delete: every call and its 
 dev/test-pg.sh stop
 ```
 
-The demo runs the real service with a pretended Incus, so **no machine is made**. For real machines on a Linux laptop with KVM, `dev/test-machine.sh` makes a throwaway Debian VM and installs everything in it with the same scripts as on a server (4 GB of memory, up to 30 GB of disk, about 15 minutes):
+The demo runs the real service with a pretended Incus, so **no machine is made**. For real machines on a Linux laptop with KVM, `dev/test-machine.sh` makes a throwaway Debian VM and installs everything in it with the same scripts as on a server (4 GB of memory, up to 30 GB of disk, 30 to 60 minutes, most of it for the images of nine systems):
 
 ```sh
 dev/test-machine.sh create     # needs qemu and genisoimage, no root
@@ -49,7 +49,22 @@ dev/test-machine.sh destroy
 - **A guard** ([`deploy/walls.sh`](deploy/walls.sh)) watches the firewall rules. If something removes them, it blocks the student network, restores the rules, and only then opens it again.
 - **Nothing is half done.** The wish is stored first; a loop finishes what a crash interrupted. Repeating a call is harmless, and a deleted id never comes back.
 - **Not oversold.** Plans may promise 80 % of memory and disk, and there is a maximum number of machines. Then the answer is "full".
+- **Nine systems to choose from:** see below. [`src/systems.ts`](src/systems.ts) holds what differs between them; the walls, the limits and "no key: no login" are the same for all.
 - **Abuse:** machines that look like mining or scanning are reported to the admins. The service never stops one by itself.
+
+### The systems
+
+| | Security updates | Packages |
+|---|---|---|
+| Ubuntu 24.04, Debian 13, Debian 12 | by themselves | apt |
+| Fedora 44, AlmaLinux 9 | by themselves | dnf |
+| Alpine 3.23 | by themselves | apk |
+| Arch, openSUSE Tumbleweed | by hand, said at login | pacman, zypper |
+| Kali, the small base without attack tools | by hand, said at login | apt |
+
+[`deploy/build-images.sh`](deploy/build-images.sh) makes our own image of each from the public one of linuxcontainers.org. It refuses an image that still holds a user, SSH host keys or a machine id. The setting `IMAGES` says which are offered, and only those whose image is really there appear in the list.
+
+Not here: Red Hat Enterprise Linux 10 and its relatives need a processor with AVX2, FreeBSD needs a full virtual machine, and for Gentoo there is no public image.
 
 ### The calls
 
@@ -57,6 +72,7 @@ All need a bearer token (audience `urn:crisper:rental`, scope `rental:backend`) 
 
 | Call | What it does |
 |---|---|
+| `GET /v1/images` | The systems to choose from: `{"items": [{"id", "name", "note"}]}` |
 | `PUT /v1/rentals/{id}` | Create or change it, body `{"owner_sub", "plan", "spec": {"image", "ssh_public_key"}}` |
 | `GET /v1/rentals/{id}` | `{"state", "endpoints", "message"}`, state `pending`, `running`, `suspended`, `failed` or `deleted`. The endpoint holds the finished `ssh` command |
 | `POST /v1/rentals/{id}/suspend`, `/resume`, `/restart` | Stop and keep the disk, start again, restart |
@@ -70,7 +86,8 @@ When a state changes, the event `rental.state_changed` goes to RabbitMQ ([format
 ```sh
 dev/test-pg.sh && npm test    # against a real PostgreSQL and a pretended Incus
 npm run test:broker           # against a real RabbitMQ, with only the rights the service needs
-dev/test-machine.sh test           # in the VM: real machines that try to break out, reach each other and use up the server
+dev/test-machine.sh test      # in the VM: real machines that try to break out, reach each other and use up the server
+dev/test-machine.sh systems   # in the VM: one machine of each operating system, from the first login to the delete
 ```
 
 ## What is not done

@@ -43,6 +43,7 @@ try {
   const path = `/v1/rentals/${newRental()}`;
   const order = { owner_sub: newOwner(), plan: plan(), spec: { image: 'ubuntu-24.04', ssh_public_key: sshKey() } };
   await call('Without a token nobody gets in', 401, 'GET', path, undefined, '');
+  await call('What can be chosen (here from a public server; an installation shows its own images)', 200, 'GET', '/v1/images');
   await call('A student rents a machine', 202, 'PUT', path, order);
   await until('running', path);
   await call('It runs. This command is all the student needs', 200, 'GET', path);

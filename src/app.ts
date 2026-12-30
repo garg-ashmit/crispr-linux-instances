@@ -144,6 +144,8 @@ export function buildApp(deps: Deps): { app: FastifyInstance; rentals: Rentals; 
       if (req.method !== 'GET') actions.inc({ action: `${req.method} ${req.routeOptions.url ?? ''}`, status: reply.statusCode });
     });
 
+    api.get('/v1/images', async () => rentals.images());
+
     type P = { Params: { id: string } };
     api.put<P>('/v1/rentals/:id', async (req, reply) => reply.status(202).send(await rentals.put(req.params.id, req.body)));
     api.get<P>('/v1/rentals/:id', async (req) => rentals.get(req.params.id));

@@ -11,7 +11,7 @@ import { Bastion } from '../../src/bastion.js';
 import { Exports, type ObjectStore } from '../../src/exports.js';
 import { KEY, instanceName, projectName } from '../../src/incus/policy.js';
 import { reading } from '../../src/usage.js';
-import { IMAGE, type Lab, type Machine, cfg, incus, live, log, run, sh, startLab } from './lab.js';
+import { IMAGE, type Lab, type Machine, cfg, incus, ioMax, live, log, run, sh, startLab } from './lab.js';
 import { plan } from '../helpers.js';
 
 const reach = (m: Machine, host: string, port: number) => sh(m, `timeout 5 bash -c 'echo > /dev/tcp/${host}/${port}'`);
@@ -71,27 +71,31 @@ describe.skipIf(!live)('isolation (live Incus)', { timeout: 60_000 }, () => {
 
   describe('disk speed', () => {
     const limits = async (m: Machine) => (await sh(m, 'cat /sys/fs/cgroup/io.max')).out;
-    const MB = 120;
-    /** Seconds to write or read 120 MB past the cache. */
-    const seconds = async (m: Machine, dd: string) => { const t = Date.now(); const r = await sh(m, `dd ${dd} bs=1M count=${MB} status=none`, 120_000); expect(r.code).toBe(0); return (Date.now() - t) / 1000; };
+    /** Runs dd past the cache; seconds it took. */
+    const seconds = async (m: Machine, dd: string) => { const t = Date.now(); const r = await sh(m, `dd ${dd} status=none`, 120_000); expect(r.code, r.out).toBe(0); return (Date.now() - t) / 1000; };
 
     it('one machine stays under its limit, however fast the disk is', async () => {
-      expect(await limits(b)).toMatch(/rbps=50000000 wbps=30000000/);
-      const w = await seconds(b, 'if=/dev/zero of=$HOME/speed oflag=direct');
-      const r = await seconds(b, 'if=$HOME/speed of=/dev/null iflag=direct');
-      console.log(`one machine: writes ${Math.round(MB / w)} MB/s, reads ${Math.round(MB / r)} MB/s`);
-      expect(MB * 1.048 / w).toBeLessThan(36);
-      expect(MB * 1.048 / r).toBeLessThan(60);
+      expect(await limits(b)).toMatch(ioMax());
+      await seconds(b, 'if=/dev/zero of=$HOME/speed bs=1M count=120 oflag=direct');
+      for (const [what, limit, dd] of [['writes', cfg.diskWrite, 'if=/dev/zero of=$HOME/speed conv=notrunc oflag=direct'], ['reads', cfg.diskRead, 'if=$HOME/speed of=/dev/null iflag=direct']] as const) {
+        if (!limit) continue;
+        const n = parseInt(limit, 10);
+        // For about 6 seconds: small blocks for a limit in operations, large ones for a speed.
+        const [bs, count, unit] = limit.endsWith('iops') ? ['4k', n * 6, 'operations'] : ['1M', Math.min(120, n * 6), 'MiB'];
+        const rate = count / await seconds(b, `${dd} bs=${bs} count=${count}`);
+        console.log(`one machine ${what} ${Math.round(rate)} ${unit} per second, limit ${limit}`);
+        expect(rate).toBeLessThan(n * 1.2);
+      }
       await sh(b, 'rm -f $HOME/speed');
     }, 180_000);
 
     it('a new plan and a restart keep it', async () => {
       const m = await lab.rent();
       await lab.rentals.put(m.id, { owner_sub: m.owner, plan: plan({ storage_gib: 2, memory_mib: 512 }), spec: { image: IMAGE, ssh_public_key: (await incus.findInstance(instanceName(m.id)))!.config[KEY.sshKey]! } });
-      expect(await limits(m)).toMatch(/rbps=50000000 wbps=30000000/);
+      expect(await limits(m)).toMatch(ioMax());
       await lab.rentals.restart(m.id);
       for (let i = 0; i < 60 && (await sh(m, 'true')).code !== 0; i++) await new Promise((r) => setTimeout(r, 1000));
-      expect(await limits(m)).toMatch(/rbps=50000000 wbps=30000000/);
+      expect(await limits(m)).toMatch(ioMax());
       await lab.rentals.delete(m.id);
     }, 300_000);
   });
@@ -102,10 +106,16 @@ describe.skipIf(!live)('isolation (live Incus)', { timeout: 60_000 }, () => {
     });
 
     it('cannot send mail: the ports of mail servers are shut', async () => {
-      // A public mail server that the host itself does reach, so a refusal comes from our rules.
       const server = 'smtp.gmail.com';
-      await run('timeout', ['10', 'bash', '-c', `echo > /dev/tcp/${server}/587`]);
-      for (const port of [25, 465, 587]) expect((await reach(a, server, port)).code).not.toBe(0);
+      // When the host itself gets there, a refusal comes from our rules. Behind an outer firewall that shuts mail too, only the way of the
+      // refusal tells: our rule answers at once, the firewall outside is another matter.
+      const host = await run('timeout', ['10', 'bash', '-c', `echo > /dev/tcp/${server}/587`]).then(() => true, () => false);
+      if (!host) console.log('the host itself cannot reach a mail server: looking for the answer of our own rule');
+      for (const port of [25, 465, 587]) {
+        const r = await reach(a, server, port);
+        expect(r.code).not.toBe(0);
+        if (!host) expect(r.out).toMatch(/refused/i);
+      }
       expect((await reach(a, 'deb.debian.org', 80)).code).toBe(0);
     }, 90_000);
 

@@ -8,6 +8,7 @@ WHERE THINGS ARE
   src/incus/policy.ts  EVERYTHING that decides what a student may do: limits, project restrictions, network rules, key check. Read this first.
   src/rentals.ts       create, suspend, resume, delete, and the reconcile loop
   src/store.ts         database: states, addresses, outbox, usage, exports; Leader = which copy runs the loops
+  src/systems.ts       the operating systems: name and note for the portal, and what differs between them
   src/usage.ts exports.ts bastion.ts loops.ts outbox.ts cloudinit.ts app.ts server.ts
   src/bootstrap.ts     admin, once per host: student bridge, ACL, bastion
   deploy/              install-host.sh, make-env.sh, release.sh, setup-students.sh: first installation, in this order
@@ -32,6 +33,14 @@ BACKGROUND LOOPS (one active copy, by a PostgreSQL session lock)
   Alert on: loop_last_success_timestamp_seconds too old, loop_errors_total rising, outbox_oldest_age_seconds, rental_abuse_suspects > 0,
   host_share above 0.9 (kind memory, storage, pool), and "STUDENT NETWORK STAYS BLOCKED" in journalctl -u crisper-walls.
 
+SYSTEMS
+  Offered = in the setting IMAGES and the image is on this machine. GET /v1/images shows them in the order of src/systems.ts.
+  Add one that the table knows: put {"alias":"crisper/<id>"} for it into IMAGES (sudo deploy/set-env.sh IMAGES), then sudo deploy/setup-students.sh.
+  Take one away: out of IMAGES. Machines that exist keep it. A new release (alpine-3.24, say): a new line in src/systems.ts, build-images.sh and
+  make-env.sh, then dev/test-machine.sh systems <id>. Look twice a year: Fedora gets updates for 13 months only, a numbered Alpine for two years.
+  Updates: Ubuntu, Debian, Fedora, AlmaLinux and Alpine by themselves. Arch, Tumbleweed and Kali not: a large change could break a machine at night.
+  Room: a new machine uses about 0.1 GB (Alpine) to 1 GB (Arch). Plans with less than 5 GB of disk are tight for everything but Alpine.
+
 SECURITY MODEL
   Machine   unprivileged container under AppArmor with its own host uid range, no nesting, no Incus socket; CPU, memory, process, disk and network limits.
   Project   Incus itself refuses privileged machines, host paths, devices and raw config, whatever this service sends.
@@ -42,11 +51,12 @@ SECURITY MODEL
   Uid range every machine has its own. The service creates one machine at a time and checks it. Never create machines by hand while it runs.
   Kernel    containers share the host's kernel: install its security updates promptly and reboot.
   Guard     crisper-walls: when something removes the network rules (a firewall reload does), it blocks the student network, restores the rules,
-            cuts connections opened meanwhile and unblocks. A machine without an address filter is cut off alone.
+            cuts connections opened meanwhile and unblocks. A machine without an address filter is cut off alone. When the host has its own
+            firewall as a table "inet guard" in /etc/nftables.conf and that table is gone, the file is loaded again.
   Shared    kernel limits, open connections (4000 per machine) and DNS questions (30 per second) are set by host-setup.sh, so that one student
             cannot use up what all share.
-  Disk      each machine reads at most 50 MB and writes at most 30 MB per second (DISK_READ_LIMIT, DISK_WRITE_LIMIT). On turning disks many small
-            accesses hurt more than large ones: there a number of operations, such as 150iops, protects better. Incus 6.0 takes one of the two.
+  Disk      each machine gets 150 reads and 100 writes per second (DISK_READ_LIMIT, DISK_WRITE_LIMIT), made for turning disks, where many small
+            accesses hurt more than large ones. On fast disks a speed such as 50MB is kinder. Incus 6.0 takes one of the two.
             A change counts for new machines, and for others with their next change of plan.
   Room      plans may promise 80 % of memory and of the pool, and there are at most MAX_MACHINES machines (15). Then the answer is "full".
   Incus     whoever holds the socket is as good as root on the host. The Incus HTTPS API stays OFF.
@@ -57,10 +67,11 @@ DEVELOP
   On a broker of your own: AMQP_DECLARE=true makes the exchange. Refused outside ENV_NAME=dev.
   A whole machine in a throw-away VM (plain qemu, no root; 4 GiB RAM, up to 30 GiB disk). The workflow "machine", started by hand, does the same:
     dev/test-machine.sh create;  dev/test-machine.sh install;  dev/test-machine.sh rehearsal;  dev/test-machine.sh test;  dev/test-machine.sh destroy
-  Another image: LIVE_IMAGE=debian-12 dev/test-machine.sh test.   Abuse detection, 12 minutes: ABUSE=1 dev/test-machine.sh test abuse
+  Every operating system: dev/test-machine.sh systems, or only some: dev/test-machine.sh systems kali archlinux.   Abuse detection, 12 minutes: ABUSE=1 dev/test-machine.sh test abuse
 
-START FROM NOTHING   (every step is safe to repeat; about 15 minutes)
+START FROM NOTHING   (every step is safe to repeat; about 15 minutes, and 2 to 5 more for each operating system)
   Needs: an empty Debian 13 machine, no Docker, no swap; an EMPTY second disk for the students' machines (here /dev/sdb); internet by 80 and 443.
+  Which disk is it? Look with lsblk before step 2 each time: the names (sda, sdb) can change with a restart. Afterwards the name no longer matters.
   1. Put the code there, from one commit. It must belong to root and be writable by root only:
        git archive <commit> | ssh <machine> 'sudo mkdir -p /srv/apps/linux-instances && sudo tar -x --no-same-owner -C /srv/apps/linux-instances
          && sudo chmod -R go-w /srv/apps/linux-instances'
@@ -95,7 +106,7 @@ RELEASE AND THE WAY BACK
   sudo deploy/release.sh <new commit> <old commit>. Ends with 0 only when /readyz answers. A deploy agent can call it and go back when it fails.
   By hand back: the same command with the old commit. Students' machines run on during both. Database changes only add, so the old version runs on
   the new tables. IMAGE_REPO in image.env: localhost/linux-instances builds here, ghcr.io/<owner>/crispr-linux-instances pulls.
-  Monthly: sudo deploy/build-images.sh, so that new machines start with updates (existing ones update themselves).
+  Monthly: sudo deploy/build-images.sh, so that new machines start with updates. One that fails keeps its old image and does not stop the others.
 
 BACKUP AND RESTORE
   Every night 02:30 into /var/backups/linux-instances, 7 days. By hand: sudo linux-instances-backup.   Restore: sudo deploy/restore.sh <dump> --yes

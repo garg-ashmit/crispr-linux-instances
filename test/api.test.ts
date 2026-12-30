@@ -211,11 +211,11 @@ describe('lifecycle', () => {
     expect((await put(id, { ...b, plan: plan({ memory_mib: 2048 }) })).statusCode).toBe(202);
     expect(machine(id).config['limits.memory']).toBe('2048MiB');
     expect(machine(id).devices.eth0!['ipv4.address']).toBe('10.210.0.16');
-    expect(machine(id).devices.root).toMatchObject({ 'limits.read': '50MB', 'limits.write': '30MB' });
+    expect(machine(id).devices.root).toMatchObject({ 'limits.read': '150iops', 'limits.write': '100iops' });
     await post(id, 'restart');
     await post(id, 'suspend');
     await post(id, 'resume');
-    expect(machine(id).devices.root).toMatchObject({ 'limits.read': '50MB', 'limits.write': '30MB' });
+    expect(machine(id).devices.root).toMatchObject({ 'limits.read': '150iops', 'limits.write': '100iops' });
     expect((await put(id, { ...b, plan: plan({ storage_gib: 5 }) })).statusCode).toBe(409);
   });
 
@@ -667,12 +667,49 @@ describe('a machine that is being deleted while Incus reads the list', () => {
   });
 });
 
+describe('operating systems', () => {
+  const images = async () => (await app.inject({ url: '/v1/images', headers: auth })).json().items as { id: string; name: string; note: string }[];
+  const wish = (image: unknown) => ({ image, ssh_public_key: sshKey() });
+
+  it('lists only what is in the settings and really on this machine', async () => {
+    expect((await app.inject({ url: '/v1/images' })).statusCode).toBe(401);
+    expect((await images()).map((i) => i.id)).toEqual(['ubuntu-24.04', 'debian-12']); // development: from a remote server
+    cfg.images = { kali: { alias: 'c/kali' }, 'debian-13': { alias: 'c/debian-13' }, 'alpine-3.23': { alias: 'c/alpine' } };
+    fake.images = ['c/kali', 'c/debian-13', 'c/something-else'];
+    const list = await images();
+    expect(list.map((i) => i.id)).toEqual(['debian-13', 'kali']);
+    expect(Object.keys(list[0]!)).toEqual(['id', 'name', 'note']);
+    // The image is missing here: refused at once, and nothing is left behind.
+    const r = await put(newRental(), body(newOwner(), { spec: wish('alpine-3.23') }));
+    expect([r.statusCode, r.json().code]).toEqual([400, 'unknown_image']);
+    expect(r.json().title).toContain('"alpine-3.23" is not offered');
+    for (const bad of ['windows', '../x', 'A', '', 7, undefined, '__proto__']) expect((await put(newRental(), body(newOwner(), { spec: wish(bad) }))).statusCode, String(bad)).toBe(400);
+    expect(fake.instances.size).toBe(0);
+  });
+
+  it('a machine keeps its system when that leaves the list', async () => {
+    const { id, b } = await rent();
+    cfg.images = { 'debian-12': cfg.images['debian-12']! };
+    expect((await put(id, { ...b, plan: plan({ memory_mib: 2048 }) })).statusCode).toBe(202);
+    expect(machine(id).config['limits.memory']).toBe('2048MiB');
+    expect((await put(id, { ...b, spec: { ...b.spec, image: 'debian-12' } })).statusCode).toBe(409);
+    expect((await put(newRental(), body(newOwner()))).statusCode).toBe(400);
+  });
+
+  it('says so when Incus does not answer, instead of an empty list', async () => {
+    await fake.stop();
+    expect((await app.inject({ url: '/v1/images', headers: auth })).statusCode).toBeGreaterThanOrEqual(500);
+    await fake.start();
+  });
+});
+
 describe('virtual machines', () => {
   const vm = (over: Record<string, unknown> = {}) => plan({ cpu_millicores: 1000, extra: { instance_type: 'vm' }, ...over });
   beforeEach(() => { cfg.allowVms = true; });
 
   it('uses the VM image and settings, and refuses an image without one', async () => {
     cfg.images = { 'ubuntu-24.04': { alias: 'c/ubuntu', vmAlias: 'c/ubuntu-vm' }, 'debian-12': { alias: 'c/debian' } };
+    fake.images = ['c/ubuntu', 'c/debian'];
     const { id } = await rent({ plan: vm() });
     expect(machine(id)).toMatchObject({ type: 'virtual-machine', source: { alias: 'c/ubuntu-vm' }, status: 'Running' });
     expect(machine(id).config).toMatchObject({ 'limits.cpu': '1', 'security.secureboot': 'true', 'security.agent.metrics': 'false', 'security.guestapi': 'false' });

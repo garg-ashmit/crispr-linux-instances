@@ -1,5 +1,6 @@
 # The whole thing on a fresh machine (Debian 13, a strict firewall, an older processor, a second disk): installed from nothing by the scripts of
-# RUNBOOK.txt, rehearsal of failures and repairs, then every live isolation test with real student machines. About 45 minutes,
+# RUNBOOK.txt, rehearsal of failures and repairs, every live isolation test with real student machines, then the tests of one machine for each operating system,
+# one after the other. One to two hours,
 # so only by hand; the same runs on a laptop: dev/test-machine.sh.
 name: machine
 on:
@@ -12,7 +13,7 @@ concurrency:
 jobs:
   machine:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with: { persist-credentials: false }
@@ -31,5 +32,6 @@ jobs:
       - run: dev/test-machine.sh install
       - run: dev/test-machine.sh rehearsal
       - run: dev/test-machine.sh test
+      - run: dev/test-machine.sh systems
       - if: failure()
         run: dev/test-machine.sh ssh 'sudo journalctl -u linux-instances -u linux-instances-db -u crisper-walls -u incus -n 150 --no-pager -o short-iso; sudo nft list ruleset | head -150; free -m; df -h'

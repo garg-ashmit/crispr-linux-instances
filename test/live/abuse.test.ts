@@ -1,11 +1,12 @@
 /**
  * Real load against the abuse detection. Takes 12 minutes, so only with ABUSE=1. The "scan" goes to private addresses, which the
- * host drops: nothing leaves the machine it runs on.
+ * host drops: nothing leaves the machine it runs on. A slow machine scans slowly: with half a processor of 2013 this scanner sent 80 packets
+ * per second instead of the 330 it tries. The limit comes from the setting ABUSE_PACKETS_PER_SECOND, as in the service.
  */
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { KEY, type Plan } from '../../src/incus/policy.js';
 import { reading, suspicions } from '../../src/usage.js';
-import { type Lab, type Machine, incus, live, sh, startLab } from './lab.js';
+import { type Lab, type Machine, cfg, incus, live, sh, startLab } from './lab.js';
 import { plan } from '../helpers.js';
 
 describe.skipIf(!live || process.env.ABUSE !== '1')('abuse detection (live Incus)', () => {
@@ -51,7 +52,7 @@ while True:
     const activity = await lab.store.activity(1);
     console.log(activity.map((a) => ({ who: ['miner', 'scanner', 'normal'][ours.indexOf(a.rental_id)], ...a })));
     // The window in production is 6 hours; here 0.2.
-    const found = suspicions(activity, plans, { hours: 0.2, cpuShare: 0.9, packetsPerSecond: 100 });
+    const found = suspicions(activity, plans, { hours: 0.2, cpuShare: cfg.abuse.cpuShare, packetsPerSecond: cfg.abuse.packetsPerSecond });
     const kinds = (m: Machine) => found.filter((f) => f.rental_id === m.id).map((f) => f.kind);
     expect(kinds(miner)).toEqual(['mining']);
     // This scanner may also keep its half CPU busy all the time; then both are true.

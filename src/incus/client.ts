@@ -179,6 +179,11 @@ export class Incus {
     return this.getOrNull<InstanceState>(`/1.0/instances/${encodeURIComponent(name)}/state?${this.q(project)}`);
   }
 
+  /** Names of the images on this host. */
+  async imageAliases(): Promise<string[]> {
+    return (await this.call<{ name: string }[]>('GET', '/1.0/images/aliases?recursion=1')).metadata.map((a) => a.name);
+  }
+
   /** Starts the create operation and returns its id (image download and unpacking may take minutes). */
   async createInstance(project: string, body: object): Promise<string | undefined> {
     return (await this.call('POST', `/1.0/instances?${this.q(project)}`, body)).operation;

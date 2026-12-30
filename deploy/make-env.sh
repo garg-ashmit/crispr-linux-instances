@@ -20,7 +20,9 @@ if [ ! -f "$DIR/app.env" ]; then
     echo "TLS_CERT_FILE=$DIR/tls/tls.crt"
     echo "TLS_KEY_FILE=$DIR/tls/tls.key"
     echo "BASTION_INSTANCE=bastion"
-    echo 'IMAGES={"ubuntu-24.04":{"alias":"crisper/ubuntu-24.04"},"debian-12":{"alias":"crisper/debian-12"}}'
+    printf 'IMAGES={'; c=
+    for i in ubuntu-24.04 debian-13 debian-12 fedora-44 almalinux-9 opensuse-tumbleweed archlinux alpine-3.23 kali; do printf '%s"%s":{"alias":"crisper/%s"}' "$c" "$i" "$i"; c=,; done
+    echo '}'
     echo "MAX_MACHINES=15"
     ask OIDC_ISSUER "https address of Crispr One, exactly as in its tokens"
     ask OIDC_JWKS_URL "where its public keys are, reachable from here"

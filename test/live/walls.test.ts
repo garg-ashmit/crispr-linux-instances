@@ -98,6 +98,8 @@ for s in got[-8:]:
     except OSError: pass
 open("/tmp/gap", "w").write("%d %d" % (len(got), alive))'`, 200_000);
     await wait(3000);
+    // The host's own firewall, if it has one as a table of its own: the flush takes that away too.
+    const guard = await nft('list', 'table', 'inet', 'guard').catch(() => '');
     const t = Date.now();
     await nft('flush', 'ruleset');
     for (let i = 0; i < 120; i++) {
@@ -116,6 +118,11 @@ open("/tmp/gap", "w").write("%d %d" % (len(got), alive))'`, 200_000);
     console.log(`${opened} connections to the host opened in the gap, ${alive} still usable`);
     expect(alive).toBe(0);
     expect((await run('sh', ['-c', 'systemctl is-active crisper-walls'])).stdout.trim()).toBe('active');
+    if (guard) {
+      const back = await nft('list', 'table', 'inet', 'guard').catch(() => '');
+      if (!back) await run('sh', ['-c', 'printf %s "$1" | /usr/sbin/nft -f -', 'sh', guard]); // never leave the host open
+      expect(back.match(/chain \w+/g)).toEqual(guard.match(/chain \w+/g));
+    }
   });
 
   it('cut off a machine without an address filter, and only that one', async () => {

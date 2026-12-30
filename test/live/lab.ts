@@ -62,6 +62,12 @@ export async function startLab(): Promise<Lab> {
   };
 }
 
+/** What the kernel shows in io.max for the disk limits of the settings. */
+export function ioMax(): RegExp {
+  const part = (v: string | undefined, c: string) => (!v ? '' : v.endsWith('iops') ? `(?=.*\\b${c}iops=${parseInt(v, 10)}\\b)` : `(?=.*\\b${c}bps=${parseInt(v, 10)}000000\\b)`);
+  return new RegExp(`${part(cfg.diskRead, 'r')}${part(cfg.diskWrite, 'w')}`);
+}
+
 /** Run a shell command inside the machine as the student (uid 1000). Never throws: returns the exit code. */
 export async function sh(m: Machine, cmd: string, timeout = 120_000): Promise<{ code: number; out: string }> {
   try {

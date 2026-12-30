@@ -7,8 +7,9 @@ import {
 } from './incus/policy.js';
 import { Capacity, need } from './capacity.js';
 import { KEY_FILE, STUDENT_USER, userData } from './cloudinit.js';
-import type { Config } from './config.js';
+import type { Config, ImageSource } from './config.js';
 import type { RentalRow, Store } from './store.js';
+import { SYSTEMS } from './systems.js';
 
 export type RentalState = 'pending' | 'running' | 'suspended' | 'failed' | 'deleted';
 
@@ -134,6 +135,18 @@ export class Rentals {
 
   // ----------------------------------------------------------------------------------------------------------------- reads
 
+  /** The systems in the setting IMAGES whose image is really here (or on a remote server, in development). */
+  private async offered(): Promise<Map<string, ImageSource>> {
+    const here = new Set(await this.incus.imageAliases());
+    return new Map(Object.entries(this.cfg.images).filter(([, i]) => i.server || here.has(i.alias)));
+  }
+
+  /** GET /v1/images: what the portal shows, in this order. */
+  async images(): Promise<{ items: { id: string; name: string; note: string }[] }> {
+    const offered = await this.offered();
+    return { items: Object.entries(SYSTEMS).filter(([id]) => offered.has(id)).map(([id, { name, note }]) => ({ id, name, note })) };
+  }
+
   async get(rentalId: string): Promise<RentalView> {
     checkRentalId(rentalId);
     const row = await this.store.rental(rentalId);
@@ -190,16 +203,17 @@ export class Rentals {
     const ownerSub = b.owner_sub;
     projectName(ownerSub);
     const plan = checkPlan(b.plan, this.cfg.planCeiling, this.cfg.allowVms);
-    const spec = checkSpec(b.spec, this.cfg.images);
-    const img = this.cfg.images[spec.image]!;
-    if (plan.extra?.instance_type === 'vm' && !img.server && !img.vmAlias) throw new PolicyError(`${spec.image} is not offered as a virtual machine`);
+    const spec = checkSpec(b.spec);
     return this.change('put', rentalId, async (answer) => {
       const row = await this.store.rental(rentalId);
       if (row && row.owner_sub !== ownerSub) throw new Conflict('rental_id belongs to another owner');
       if (row?.deleting_at) throw new Conflict('This rental was deleted. Use a new rental_id.', 'deleted');
       const inst = await this.incus.findInstance(instanceName(rentalId));
       if (inst) return this.update(rentalId, inst, ownerSub, plan, spec);
-      return this.create(rentalId, ownerSub, plan, spec, answer);
+      const img = (await this.offered()).get(spec.image);
+      if (!img) throw new PolicyError(`The system "${spec.image}" is not offered. Choose one from the list.`, 400, 'unknown_image');
+      if (plan.extra?.instance_type === 'vm' && !img.server && !img.vmAlias) throw new PolicyError(`${spec.image} is not offered as a virtual machine`);
+      return this.create(rentalId, ownerSub, plan, spec, img, answer);
     });
   }
 
@@ -279,7 +293,7 @@ export class Rentals {
   }
 
   /** Keeps the rental's lock until the machine runs, so that a delete or suspend sent meanwhile finds a finished machine. */
-  private async create(rentalId: string, ownerSub: string, plan: Plan, spec: Spec, answer: (v: RentalView) => void): Promise<RentalView> {
+  private async create(rentalId: string, ownerSub: string, plan: Plan, spec: Spec, img: ImageSource, answer: (v: RentalView) => void): Promise<RentalView> {
     await this.store.announce(rentalId, ownerSub, 'pending', MSG.creating);
     let op: string | undefined;
     let project: string;
@@ -290,7 +304,6 @@ export class Rentals {
       const inUse = (await this.incus.listAllInstances()).filter((i) => i.name !== instanceName(rentalId)).map((i) => i.devices.eth0?.['ipv4.address'] ?? '');
       const address = await this.store.address(rentalId, new Set(inUse), this.addresses.next);
       if (!address) throw new Conflict('No free address for another machine. Ask the club admins.', 'full');
-      const img = this.cfg.images[spec.image]!;
       const now = new Date().toISOString();
       const vm = plan.extra?.instance_type === 'vm';
       op = await this.capacity.reserve(rentalId, need(plan, true), () => this.incus.createInstance(project, {
@@ -300,7 +313,7 @@ export class Rentals {
         profiles: [],
         config: {
           ...instanceConfig(plan, this.settings()),
-          'cloud-init.user-data': userData(spec.ssh_public_key),
+          'cloud-init.user-data': userData(spec.ssh_public_key, spec.image),
           'boot.autostart': 'true',
           [KEY.rentalId]: rentalId,
           [KEY.ownerSub]: ownerSub,

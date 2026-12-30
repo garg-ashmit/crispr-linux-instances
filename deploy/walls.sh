@@ -12,6 +12,7 @@ BRIDGE="${BRIDGE:-crisper-stu0}"
 NET="${NET:-10.210.0.0/22}"
 BASTION="${BASTION:-bastion}"
 LIMIT=/etc/crisper/student-connections.nft
+HOST_RULES=/etc/nftables.conf
 
 ports() { ls "/sys/class/net/$BRIDGE/brif" 2>/dev/null; }
 
@@ -106,8 +107,17 @@ restore() {
 # Without the network rules everything is open. Every other question can wait until it is shut.
 shut() { if [ -d "/sys/class/net/$BRIDGE" ] && ! nft list chain inet incus "acl.$BRIDGE" >/dev/null 2>&1; then block; fi; }
 
+# The firewall of this machine itself, when it is a table "inet guard" in /etc/nftables.conf: a flush takes that away too. Not when loading the
+# file would flush everything once more. A mistake in it must not keep the students' network blocked.
+host_firewall() {
+  grep -q '^[[:space:]]*table inet guard {' "$HOST_RULES" 2>/dev/null && ! grep -q '^[[:space:]]*flush ruleset' "$HOST_RULES" || return 0
+  nft list table inet guard >/dev/null 2>&1 && return 0
+  if nft -f "$HOST_RULES"; then echo "table inet guard was gone, loaded again"; else echo "table inet guard IS MISSING and $HOST_RULES does not load" >&2; fi
+}
+
 check() {
   shut
+  host_firewall
   local m; m=$(missing)
   if [ -n "$(grep -v '^address filter' <<<"$m")" ] || nft list table inet crisper_block >/dev/null 2>&1; then
     echo "missing: $(tr '\n' ';' <<<"$m")" >&2

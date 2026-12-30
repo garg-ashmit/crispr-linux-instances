@@ -8,9 +8,13 @@ const good = {
 
 describe('settings', () => {
   it('disk speed has a limit unless it is switched off on purpose', () => {
-    expect(loadConfig(good)).toMatchObject({ diskRead: '50MB', diskWrite: '30MB' });
+    expect(loadConfig(good)).toMatchObject({ diskRead: '150iops', diskWrite: '100iops', abuse: { packetsPerSecond: 40 } });
     expect(loadConfig({ ...good, DISK_READ_LIMIT: '300iops', DISK_WRITE_LIMIT: 'none' })).toMatchObject({ diskRead: '300iops', diskWrite: undefined });
     for (const v of ['50', '0MB', '50MB,300iops', 'fast']) expect(() => loadConfig({ ...good, DISK_WRITE_LIMIT: v })).toThrow('DISK_WRITE_LIMIT');
+  });
+
+  it('offers only systems we know how to prepare', () => {
+    expect(() => loadConfig({ ...good, IMAGES: '{"windows":{"alias":"x"}}' })).toThrow('unknown system windows');
   });
 
   it('a complete production file is accepted; exports and events may be off', () => {

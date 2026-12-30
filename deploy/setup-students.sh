@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Student network, our own machine images and the jump host, as root, once after the first release.sh. Safe to repeat; also after changing
-# EXTRA_DENY_CIDRS, DENY_PORTS or STUDENT_GATEWAY. Takes 5 to 15 minutes, most of it downloads.
+# EXTRA_DENY_CIDRS, DENY_PORTS, STUDENT_GATEWAY or IMAGES (new systems are built then). 2 to 5 minutes for each new system, most of it downloads.
 #   deploy/setup-students.sh [port of the jump host on this machine, default 2222]
 set -euo pipefail
 PORT="${1:-2222}"
@@ -14,7 +14,13 @@ bootstrap() {
 }
 bootstrap network
 have() { [ -n "$(incus image alias list "crisper/$1" -f csv </dev/null)" ]; }
-if ! have ubuntu-24.04 || ! have debian-12; then "$(dirname "$0")/build-images.sh"; fi
+missing=()
+# The jump host is Debian 12, offered or not.
+for i in $({ echo debian-12; val app.env IMAGES | jq -r 'keys[]'; } | sort -u); do have "$i" || missing+=("$i"); done
+failed=0
+[ ${#missing[@]} = 0 ] || "$(dirname "$0")/build-images.sh" "${missing[@]}" || failed=1
+have debian-12 || { echo "without the image debian-12 there is no jump host" >&2; exit 1; }
 bootstrap
 systemctl restart crisper-walls
+[ "$failed" = 0 ] || { echo "network and jump host are ready, but not every image; those are not offered. Try again: deploy/build-images.sh <system>" >&2; exit 1; }
 echo "students' network, images and jump host ready"

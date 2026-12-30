@@ -31,6 +31,8 @@ export class FakeIncus {
   readonly ops = new Map<string, { status: string; err: string; done: Promise<void> }>();
   readonly files = new Map<string, string>(); // key instance:path
   readonly calls: string[] = [];
+  /** Aliases of the images on the host. */
+  images: string[] = [];
   failCreate = new Map<string, string>();
   failStart = new Set<string>();
   /** The next so many state changes answer that the machine is busy. */
@@ -124,6 +126,7 @@ export class FakeIncus {
       });
       return void res.writeHead(200, { 'content-type': 'text/plain' }).end(`${lines.join('\n')}\n`);
     }
+    if (p[1] === 'images' && p[2] === 'aliases') return sync(this.images.map((name) => ({ name, type: 'container' })));
     if (p[1] === 'resources') return sync({ memory: { total: this.hostMemory } });
     if (p[1] === 'storage-pools' && p[3] === 'resources') return sync({ space: this.pool });
     if (p[1] === 'operations') {

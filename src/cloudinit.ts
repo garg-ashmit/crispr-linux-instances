@@ -1,6 +1,8 @@
+import { SYSTEMS } from './systems.js';
+
 /**
  * First-boot configuration (cloud-init) for a student machine: one user with the key from their Crispr One profile, no passwords
- * anywhere, sshd locked to keys, unattended security updates on.
+ * anywhere, sshd locked to keys. What differs between the operating systems is in systems.ts.
  *
  * Written as JSON, which is valid YAML: nothing the student sent can break out of a string and add its own cloud-init directives.
  * The key itself was already reduced to "type base64" by checkSshKey.
@@ -13,23 +15,24 @@ export const KEY_FILE = '/etc/ssh/crisper_keys';
 /** Shown at every login: exports may be off, so it promises nothing the service does not do. */
 export const NO_BACKUP = 'This machine is not backed up. Keep a copy in git or on your own computer.';
 
-export function userData(sshKey: string): string {
+export function userData(sshKey: string, image: string): string {
+  const { family: f, login } = SYSTEMS[image]!;
+  const apt = f.packages?.includes('unattended-upgrades');
   const doc = {
     users: [
       {
         name: STUDENT_USER,
         gecos: 'Crispr student',
         shell: '/bin/bash',
-        groups: ['sudo'],
+        groups: [f.adminGroup],
         // root inside the machine is fine: it is an unprivileged container or a VM, mapped to nobody on the host
         sudo: 'ALL=(ALL) NOPASSWD:ALL',
-        lock_passwd: true,
+        ...(f.noPam ? { lock_passwd: false, passwd: '*' } : { lock_passwd: true }),
       },
     ],
     disable_root: true,
     ssh_pwauth: false,
-    package_update: true,
-    packages: ['openssh-server', 'unattended-upgrades'],
+    ...(f.packages && { package_update: true, packages: f.packages }),
     write_files: [
       {
         path: '/etc/ssh/sshd_config.d/10-crisper.conf',
@@ -44,15 +47,20 @@ export function userData(sshKey: string): string {
           '',
         ].join('\n'),
       },
-      { path: '/etc/motd', permissions: '0644', content: `\n${NO_BACKUP}\n\n` },
+      { path: '/etc/motd', permissions: '0644', content: `\n${NO_BACKUP}\n${login ? `${login}\n` : ''}\n` },
       { path: KEY_FILE, permissions: '0644', content: `${sshKey}\n` },
-      {
+      ...(apt ? [{
         path: '/etc/apt/apt.conf.d/20auto-upgrades',
         permissions: '0644',
         content: 'APT::Periodic::Update-Package-Lists "1";\nAPT::Periodic::Unattended-Upgrade "1";\n',
-      },
+      }] : []),
     ],
-    runcmd: [['systemctl', 'enable', '--now', 'ssh'], ['systemctl', 'restart', 'ssh']],
+    runcmd: [
+      ...(f.init === 'systemd'
+        ? [['systemctl', 'enable', '--now', f.sshService], ['systemctl', 'restart', f.sshService]]
+        : [['rc-update', 'add', f.sshService, 'default'], ['rc-service', f.sshService, 'restart']]),
+      ...(f.firstBoot ?? []),
+    ],
   };
   return `#cloud-config\n${JSON.stringify(doc, null, 2)}\n`;
 }

@@ -147,10 +147,11 @@ export function checkSshKey(raw: unknown): string {
   return `${type} ${b64}`;
 }
 
-export function checkSpec(raw: unknown, images: Record<string, unknown>): Spec {
+/** Whether the image is offered is asked only when a machine is made: one that exists keeps its image when that leaves the list. */
+export function checkSpec(raw: unknown): Spec {
   if (!raw || typeof raw !== 'object') throw new PolicyError('spec is required');
   const s = raw as Record<string, unknown>;
-  if (typeof s.image !== 'string' || !Object.hasOwn(images, s.image)) throw new PolicyError(`spec.image must be one of: ${Object.keys(images).join(', ')}`);
+  if (typeof s.image !== 'string' || !/^[a-z0-9][a-z0-9.-]{1,39}$/.test(s.image)) throw new PolicyError('spec.image must be an id from GET /v1/images', 400, 'unknown_image');
   return { image: s.image, ssh_public_key: checkSshKey(s.ssh_public_key) };
 }
 
