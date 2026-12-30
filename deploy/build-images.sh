@@ -12,10 +12,10 @@ NET="${NET:-crisper-stu0}"
 B=crisper-image-build
 declare -A FROM=(
   [ubuntu-24.04]=ubuntu/24.04/cloud [debian-13]=debian/13/cloud [debian-12]=debian/12/cloud [fedora-44]=fedora/44/cloud [almalinux-9]=almalinux/9/cloud
-  [opensuse-tumbleweed]=opensuse/tumbleweed/cloud [archlinux]=archlinux/cloud [alpine-3.23]=alpine/3.23/cloud [kali]=kali/cloud
+  [opensuse-tumbleweed]=opensuse/tumbleweed/cloud [archlinux]=archlinux/cloud [kali]=kali/cloud
   [ubuntu-24.04-vm]=ubuntu/24.04/cloud [debian-12-vm]=debian/12/cloud
 )
-ORDER=(ubuntu-24.04 debian-13 debian-12 fedora-44 almalinux-9 opensuse-tumbleweed archlinux alpine-3.23 kali)
+ORDER=(ubuntu-24.04 debian-13 debian-12 fedora-44 almalinux-9 opensuse-tumbleweed archlinux kali)
 
 build() {
   local alias="crisper/$1" remote="${FROM[$1]}" type=""

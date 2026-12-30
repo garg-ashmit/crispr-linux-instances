@@ -41,8 +41,7 @@ n = 0
 while n < 200000 and libc.inotify_init1(0) >= 0: n += 1
 held(n)`, async () => {
       expect((await python(other, 'import ctypes, sys\nsys.exit(0 if ctypes.CDLL(None).inotify_init1(0) >= 0 else 1)')).code).toBe(0);
-      expect((await lab.rentals.restart(other.id)).state).toBe('running');
-      await new Promise((r) => setTimeout(r, 8000));
+      await lab.restart(other);
       expect((await sh(other, 'echo alive')).out.trim()).toBe('alive');
     });
     console.log(`one machine held ${n} inotify instances`);

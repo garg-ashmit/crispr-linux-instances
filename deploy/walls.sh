@@ -6,6 +6,11 @@
 # This watches for removed rules and then: blocks the student bridge, restores everything, cuts connections opened in between, unblocks.
 # A single machine without its address filter (made by hand, say) is cut off alone.
 #   crisper-walls watch | check | restore
+# Two more things that only the host can do, for every container (Incus would need "raw.lxc" for them, which student projects must not have):
+# - memory.high below the memory limit: a machine that writes faster than its disk takes it fills its memory with waiting data. It is then
+#   slowed down; without this the kernel kills its first process.
+# - a machine whose first process is gone all the same, while Incus waits for it for ever: what is left of it is ended, so that it can be
+#   started or deleted again.
 # No pipefail: grep -q closes its pipe early.
 set -u
 BRIDGE="${BRIDGE:-crisper-stu0}"
@@ -13,6 +18,13 @@ NET="${NET:-10.210.0.0/22}"
 BASTION="${BASTION:-bastion}"
 LIMIT=/etc/crisper/student-connections.nft
 HOST_RULES=/etc/nftables.conf
+CG="${CG:-/sys/fs/cgroup}"
+# Share of the memory limit where the brake starts.
+MEMORY_HIGH="${MEMORY_HIGH:-85}"
+# Operations per second next to a disk limit in MB per second. One operation is at most 64 KB on the thin pool.
+READ_OPS="${READ_OPS:-640}"
+WRITE_OPS="${WRITE_OPS:-400}"
+declare -A dead_since=()
 
 ports() { ls "/sys/class/net/$BRIDGE/brif" 2>/dev/null; }
 
@@ -145,21 +157,71 @@ check() {
   fi
 }
 
+brakes() {
+  local d max high dev line
+  for d in "$CG"/lxc.payload.*/; do
+    max=$(cat "$d/memory.max" 2>/dev/null) || continue
+    if [[ "$max" =~ ^[0-9]+$ ]]; then
+      high=$((max / 100 * MEMORY_HIGH / 4096 * 4096))
+      [ "$(cat "$d/memory.high" 2>/dev/null)" = "$high" ] || echo "$high" > "$d/memory.high"
+    fi
+    while read -r line; do
+      dev=${line%% *}
+      if [[ "$line" =~ wbps=[0-9] && "$line" == *wiops=max* ]]; then echo "$dev wiops=$WRITE_OPS" > "$d/io.max"; fi
+      if [[ "$line" =~ rbps=[0-9] && "$line" == *riops=max* ]]; then echo "$dev riops=$READ_OPS" > "$d/io.max"; fi
+    done < <(cat "$d/io.max" 2>/dev/null)
+  done 2>/dev/null
+}
+
+# Is the first process of this container there? It is number 1 in its own list of processes.
+has_init() {
+  local p
+  while read -r p; do grep -qE '^NSpid:.*[[:space:]]1$' "/proc/$p/status" 2>/dev/null && return 0; done < <(find "$1" -name cgroup.procs -exec cat {} + 2>/dev/null)
+  return 1
+}
+
+rescue() {
+  local m name d pids age dev
+  for m in "$CG"/lxc.monitor.*/; do
+    pids=$(cat "$m/cgroup.procs" 2>/dev/null)
+    [ -n "$pids" ] || continue
+    name=$(basename "$m"); name=${name#lxc.monitor.}
+    d="$CG/lxc.payload.$name"
+    if has_init "$d"; then unset "dead_since[$name]"; continue; fi
+    : "${dead_since[$name]:=$SECONDS}"
+    age=$((SECONDS - dead_since[$name]))
+    # An ordinary stop is over in seconds.
+    [ "$age" -ge 30 ] || continue
+    # What it still has to write may go at full speed: Incus waits for that.
+    while read -r dev _; do echo "$dev rbps=max wbps=max riops=max wiops=max" > "$d/io.max"; done < <(cat "$d/io.max" 2>/dev/null)
+    [ "$age" -ge 60 ] || continue
+    echo 1 > "$d/cgroup.kill"
+    [ "$age" -ge 120 ] || continue
+    echo "$name: its first process is gone and Incus does not notice; ending its monitor" >&3
+    # shellcheck disable=SC2086
+    kill -9 $pids
+    unset "dead_since[$name]"
+  done 3>&2 2>/dev/null
+}
+
+machines() { brakes; rescue; }
+
 case "${1:-}" in
-  check) check ;;
+  check) check; machines ;;
+  machines) machines ;;
   restore) restore ;;
   watch)
-    # Wakes at every removed chain and every change of a network port, and every 60 seconds in any case. A listener that ends is started again.
+    # Wakes at every removed chain and every change of a network port, and every 30 seconds in any case. A listener that ends is started again.
     while :; do
-      check
+      check; machines
       { ip -o monitor link & nft monitor chains 2>/dev/null | grep --line-buffered '^delete'; kill $!; } 2>/dev/null | while :; do
-        read -r -t 60 _; code=$?
+        read -r -t 30 _; code=$?
         shut
         while read -r -t 0.05 _; do :; done # the rest of the burst
-        check
+        check; machines
         [ "$code" -eq 0 ] || [ "$code" -gt 128 ] || break
       done
       sleep 1
     done ;;
-  *) echo "usage: crisper-walls watch|check|restore" >&2; exit 2 ;;
+  *) echo "usage: crisper-walls watch|check|machines|restore" >&2; exit 2 ;;
 esac

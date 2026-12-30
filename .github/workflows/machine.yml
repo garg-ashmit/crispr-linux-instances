@@ -7,8 +7,12 @@ on:
   workflow_dispatch:
     inputs:
       systems:
-        description: Only the tests of these systems, such as "debian-12 kali". Empty - everything.
+        description: Only these systems, such as "debian-12 kali", and no rehearsal. Empty - everything.
         default: ''
+      pressure:
+        description: Also measure one big file with different settings (30 minutes)
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -38,8 +42,10 @@ jobs:
       - if: inputs.systems == ''
         run: dev/test-machine.sh rehearsal
       # The walls also when the rehearsal failed, and the systems when either did: the job is red then anyway, and one run shows everything.
-      - if: ${{ !cancelled() && steps.install.outcome == 'success' && inputs.systems == '' }}
+      - if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: dev/test-machine.sh test
+      - if: ${{ !cancelled() && steps.install.outcome == 'success' && inputs.pressure }}
+        run: dev/test-machine.sh pressure
       - if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         env: { ONLY: '${{ inputs.systems }}' }
         run: |

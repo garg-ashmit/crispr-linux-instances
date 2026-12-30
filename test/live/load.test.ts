@@ -47,6 +47,9 @@ describe.skipIf(!live)('many machines (live Incus)', () => {
   it('snapshots survive neither the pool alarm nor the machine, and the pool gets its space back', async () => {
     const m = all[1]!;
     const used = async () => (await incus.poolSpace(cfg.storagePool)).used;
+    // The pool is shared: what the others write would be counted here.
+    await Promise.all(all.filter((x) => x !== m).map((x) => lab.rentals.suspend(x.id)));
+    while (lab.rentals.background.size) await Promise.all([...lab.rentals.background]);
     await sh(m, 'head -c 300M /dev/urandom > $HOME/big; sync');
     await incus.wait((await incus.call('POST', `/1.0/instances/${instanceName(m.id)}/snapshots?project=${projectName(m.owner)}`, { name: 'daily-x' })).operation);
     await sh(m, 'head -c 300M /dev/urandom > $HOME/big; sync');

@@ -7,6 +7,7 @@
 #   dev/test-machine.sh rehearsal  check the installed service from outside, break it and repair it (dev/rehearsal.mjs)
 #   dev/test-machine.sh test       copy this folder in and run the live isolation tests (or only the files named after it)
 #                             LIVE_IMAGE=debian-12, ABUSE=1 the 12 minute abuse test, LOAD=<machines>, LIVE_LOG=1
+#   dev/test-machine.sh pressure   30 minutes: one big file with different settings of memory and disk, a table at the end
 #   dev/test-machine.sh systems [id ...]   the tests of one machine for each operating system, one after the other, and a table at the end
 #   dev/test-machine.sh ssh        log in
 #   dev/test-machine.sh stop       switch it off          dev/test-machine.sh destroy    ... and delete its disks
@@ -127,7 +128,7 @@ ENVS() {
 run_tests() {
   prepare
   local code=0
-  vm "cd linux-instances && sudo env PATH=\"\$PATH\" $(ENVS) FLOOD_NET=25.1 INCUS_LIVE=1 ABUSE=${ABUSE:-0} LOAD=${LOAD:-12} npm run test:live -- ${*@Q}" || code=$?
+  vm "cd linux-instances && sudo env PATH=\"\$PATH\" $(ENVS) FLOOD_NET=25.1 INCUS_LIVE=1 ABUSE=${ABUSE:-0} PRESSURE=${PRESSURE:-0} LOAD=${LOAD:-12} npm run test:live -- ${*@Q}" || code=$?
   up; vm 'sudo systemctl start linux-instances'
   return $code
 }
@@ -165,7 +166,8 @@ destroy() {
 case ${1:-} in
   create|install|rehearsal|stop|destroy) "$1" ;;
   test) shift; run_tests "$@" ;;
+  pressure) PRESSURE=1 run_tests pressure ;;
   systems) shift; systems "$@" ;;
   ssh) shift; vm "$@" ;;
-  *) sed -n '2,17p' "$0"; exit 1 ;;
+  *) sed -n '2,18p' "$0"; exit 1 ;;
 esac

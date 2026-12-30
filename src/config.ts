@@ -43,8 +43,10 @@ export interface Config {
   planCeiling: PlanCeiling;
   /** Which instance types the core may ask for in plan.extra.instance_type. Keep VMs off: see RUNBOOK, VIRTUAL MACHINES. */
   allowVms: boolean;
-  /** Shares of the host's memory and of the pool that plans may promise in total, the pool use that costs old snapshots, and the number of rented machines, stopped ones too. */
-  capacity: { memoryShare: number; storageShare: number; poolAlarm: number; maxMachines: number };
+  /** Shares of the host's memory and of the pool that plans may promise in total, the pool use that costs old snapshots, and the number of machines: awake, and rented in total. */
+  capacity: { memoryShare: number; storageShare: number; poolAlarm: number; maxMachines: number; maxRented: number };
+  /** A machine nobody used for this long is stopped. 0: never. */
+  idleMinutes: number;
   snapshotSchedule: string;
   snapshotExpiry: string;
   /** Speed of each machine's disk. Undefined: no limit. */
@@ -171,11 +173,12 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     projectLimits: json(env, 'PROJECT_LIMITS', { instances: 3, cpu: 4, memoryMib: 8192, diskGib: 60, processes: 3000 }),
     planCeiling: json(env, 'PLAN_CEILING', { cpuMillicores: 4000, memoryMib: 8192, storageGib: 50, maxProcesses: 2000, egressMbps: 100 }),
     allowVms: env.ALLOW_VMS === '1',
-    capacity: { memoryShare: num(env, 'HOST_MEMORY_SHARE', 0.8), storageShare: num(env, 'HOST_STORAGE_SHARE', 0.8), poolAlarm: num(env, 'POOL_ALARM', 0.85), maxMachines: num(env, 'MAX_MACHINES', 15) },
+    capacity: { memoryShare: num(env, 'HOST_MEMORY_SHARE', 0.8), storageShare: num(env, 'HOST_STORAGE_SHARE', 0.8), poolAlarm: num(env, 'POOL_ALARM', 0.85), maxMachines: num(env, 'MAX_MACHINES', 15), maxRented: num(env, 'MAX_RENTED', 2 * num(env, 'MAX_MACHINES', 15)) },
+    idleMinutes: env.IDLE_MINUTES === '0' ? 0 : num(env, 'IDLE_MINUTES', 60),
     snapshotSchedule: env.SNAPSHOT_SCHEDULE ?? '@daily',
     snapshotExpiry: env.SNAPSHOT_EXPIRY ?? '5d',
-    diskRead: speed(env, 'DISK_READ_LIMIT', '150iops'),
-    diskWrite: speed(env, 'DISK_WRITE_LIMIT', '100iops'),
+    diskRead: speed(env, 'DISK_READ_LIMIT', '40MB'),
+    diskWrite: speed(env, 'DISK_WRITE_LIMIT', '20MB'),
     bastionHost: env.BASTION_HOST ?? 'bastion.invalid',
     bastionUser: env.BASTION_USER ?? 'jump',
     bastionInstance: env.BASTION_INSTANCE || undefined,

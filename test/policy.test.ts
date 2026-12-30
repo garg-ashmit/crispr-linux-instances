@@ -133,7 +133,6 @@ describe('operating systems', () => {
   it('says what is different: groups, services, updates, and the rules for Kali', () => {
     expect(doc('fedora-44')).toMatchObject({ users: [{ groups: ['wheel'] }], runcmd: [['systemctl', 'enable', '--now', 'sshd'], ['systemctl', 'restart', 'sshd']] });
     expect(doc('fedora-44').packages).toBeUndefined();
-    expect(doc('alpine-3.23').runcmd).toEqual([['rc-update', 'add', 'sshd', 'default'], ['rc-service', 'sshd', 'restart']]);
     expect(doc('archlinux').runcmd).toContainEqual(['pacman-key', '--init']);
     expect(JSON.stringify(doc('debian-13'))).toContain('Unattended-Upgrade');
     expect(JSON.stringify(doc('kali'))).not.toContain('Unattended-Upgrade');

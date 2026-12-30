@@ -88,9 +88,9 @@ describe.skipIf(!live || !cfg.bastionInstance)(`${IMAGE} (live Incus)`, { timeou
   }, 960_000);
 
   it('updates itself, or says that it does not', async () => {
-    const on = await sh(a, 'if [ -d /run/systemd/system ]; then for t in apt-daily-upgrade dnf-automatic dnf5-automatic; do systemctl is-enabled $t.timer 2>/dev/null; done; dpkg -s unattended-upgrades 2>/dev/null | grep ^Status; else rc-service crond status; ls /etc/periodic/daily/updates; fi');
+    const on = await sh(a, 'if [ -d /run/systemd/system ]; then for t in apt-daily-upgrade dnf-automatic dnf5-automatic; do systemctl is-enabled $t.timer 2>/dev/null; done; dpkg -s unattended-upgrades 2>/dev/null | grep ^Status; fi');
     if (system.login) expect(on.out).not.toMatch(/install ok|dnf/);
-    else expect(on.out).toMatch(/^enabled$|install ok|started[^]*updates/m);
+    else expect(on.out).toMatch(/^enabled$|install ok/m);
   });
 
   it('the walls: other students, the host, private networks, mail, borrowed addresses', async () => {
@@ -132,7 +132,7 @@ describe.skipIf(!live || !cfg.bastionInstance)(`${IMAGE} (live Incus)`, { timeou
   }, 1_300_000);
 
   it('no two machines share SSH host keys, a machine id or a secret key of the package manager', async () => {
-    for (const f of ['/etc/ssh/ssh_host_ed25519_key.pub', ...(IMAGE.startsWith('alpine') ? [] : ['/etc/machine-id']), ...(IMAGE === 'archlinux' ? ['/etc/pacman.d/gnupg/pubring.gpg'] : [])]) {
+    for (const f of ['/etc/ssh/ssh_host_ed25519_key.pub', '/etc/machine-id', ...(IMAGE === 'archlinux' ? ['/etc/pacman.d/gnupg/pubring.gpg'] : [])]) {
       const [x, y] = await Promise.all([a, b].map(async (m) => (await sh(m, `sudo sha256sum ${f} && sudo test -s ${f}`))));
       expect([x!.code, y!.code], f).toEqual([0, 0]);
       expect(x!.out, f).not.toBe(y!.out);

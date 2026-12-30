@@ -15,7 +15,7 @@ export const KEY_FILE = '/etc/ssh/crisper_keys';
 /** Shown at every login: exports may be off, so it promises nothing the service does not do. */
 export const NO_BACKUP = 'This machine is not backed up. Keep a copy in git or on your own computer.';
 
-export function userData(sshKey: string, image: string): string {
+export function userData(sshKey: string, image: string, idleMinutes = 0): string {
   const { family: f, login } = SYSTEMS[image]!;
   const apt = f.packages?.includes('unattended-upgrades');
   const doc = {
@@ -27,7 +27,7 @@ export function userData(sshKey: string, image: string): string {
         groups: [f.adminGroup],
         // root inside the machine is fine: it is an unprivileged container or a VM, mapped to nobody on the host
         sudo: 'ALL=(ALL) NOPASSWD:ALL',
-        ...(f.noPam ? { lock_passwd: false, passwd: '*' } : { lock_passwd: true }),
+        lock_passwd: true,
       },
     ],
     disable_root: true,
@@ -47,7 +47,7 @@ export function userData(sshKey: string, image: string): string {
           '',
         ].join('\n'),
       },
-      { path: '/etc/motd', permissions: '0644', content: `\n${NO_BACKUP}\n${login ? `${login}\n` : ''}\n` },
+      { path: '/etc/motd', permissions: '0644', content: `\n${NO_BACKUP}\n${idleMinutes ? `Nobody here and nothing running for ${idleMinutes} minutes: it goes to sleep. Files stay; start it again on the website.\n` : ''}${login ? `${login}\n` : ''}\n` },
       { path: KEY_FILE, permissions: '0644', content: `${sshKey}\n` },
       ...(apt ? [{
         path: '/etc/apt/apt.conf.d/20auto-upgrades',
@@ -56,9 +56,7 @@ export function userData(sshKey: string, image: string): string {
       }] : []),
     ],
     runcmd: [
-      ...(f.init === 'systemd'
-        ? [['systemctl', 'enable', '--now', f.sshService], ['systemctl', 'restart', f.sshService]]
-        : [['rc-update', 'add', f.sshService, 'default'], ['rc-service', f.sshService, 'restart']]),
+      ['systemctl', 'enable', '--now', f.sshService], ['systemctl', 'restart', f.sshService],
       ...(f.firstBoot ?? []),
     ],
   };

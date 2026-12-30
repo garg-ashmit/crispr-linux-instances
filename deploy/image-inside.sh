@@ -15,7 +15,7 @@ case "$ID" in
     apt-get -q update
     apt-get -qy dist-upgrade
     # shellcheck disable=SC2086
-    apt-get -qy install openssh-server sudo ca-certificates curl $auto
+    apt-get -qy install openssh-server sudo ca-certificates curl zstd $auto
     apt-get -qy autoremove --purge
     apt-get clean
     rm -rf /var/lib/apt/lists/* ;;
@@ -23,7 +23,7 @@ case "$ID" in
     # The same program under two names.
     auto=dnf-automatic; [ "$ID" != fedora ] || auto=dnf5-plugin-automatic
     dnf -qy upgrade --refresh
-    dnf -qy install openssh-server sudo bash ca-certificates curl "$auto"
+    dnf -qy install openssh-server sudo bash ca-certificates curl tar zstd "$auto"
     printf '[commands]\nupgrade_type = security\ndownload_updates = yes\napply_updates = yes\n[emitters]\nemit_via = stdio\n' > /etc/dnf/automatic.conf
     timer=dnf-automatic.timer; [ "$ID" != fedora ] || timer=dnf5-automatic.timer
     systemctl enable "$timer"
@@ -31,27 +31,19 @@ case "$ID" in
   opensuse-tumbleweed)
     zypper -nq --gpg-auto-import-keys refresh
     zypper -nq dup --no-recommends
-    zypper -nq install --no-recommends openssh sudo bash ca-certificates curl
+    zypper -nq install --no-recommends openssh sudo bash ca-certificates curl tar zstd
     zypper -nq clean --all ;;
   arch)
     pacman-key --init
     pacman-key --populate
-    pacman -Syu --noconfirm --needed openssh sudo bash ca-certificates curl
+    pacman -Syu --noconfirm --needed openssh sudo bash ca-certificates curl tar zstd
     rm -rf /var/cache/pacman/pkg/* /var/lib/pacman/sync/*
     # Made again at the first boot: it holds a secret key.
     gpgconf --homedir /etc/pacman.d/gnupg --kill all || true
     rm -rf /etc/pacman.d/gnupg ;;
-  alpine)
-    apk -q upgrade -U
-    apk -q add openssh sudo bash ca-certificates curl
-    # A numbered release only gets repairs, so all updates are safe to take.
-    printf '#!/bin/sh\napk -q upgrade -U\n' > /etc/periodic/daily/updates
-    chmod 755 /etc/periodic/daily/updates
-    rc-update -q add crond default
-    rm -rf /var/cache/apk/* ;;
   *) echo "no recipe for $ID" >&2; exit 1 ;;
 esac
-if [ "$ID" = alpine ]; then rc-update -q add sshd default; else systemctl enable "$ssh"; fi
+systemctl enable "$ssh"
 # Our rules for SSH come as a file in this directory. A system that does not read it would let more in than we think.
 mkdir -p /etc/ssh/sshd_config.d
 for f in /etc/ssh/sshd_config /usr/etc/ssh/sshd_config; do [ ! -f "$f" ] || { conf=$f; break; }; done
@@ -73,4 +65,4 @@ for f in /etc/ssh/ssh_host_*; do [ ! -e "$f" ] || bad "SSH host key $f"; done
 [ ! -s /etc/machine-id ] || bad 'it has a machine id'
 open=$(awk -F: '$2 !~ /^[!*]/ {print $1}' /etc/shadow)
 [ -z "$open" ] || bad "accounts with an open password field: $open"
-for c in sshd sudo bash curl cloud-init; do PATH="$PATH:/usr/sbin:/sbin" command -v "$c" >/dev/null || bad "$c is missing"; done
+for c in sshd sudo bash curl tar zstd cloud-init; do PATH="$PATH:/usr/sbin:/sbin" command -v "$c" >/dev/null || bad "$c is missing"; done

@@ -6,17 +6,14 @@ interface Family {
   /** Members may use sudo. */
   adminGroup: string;
   sshService: string;
-  init: 'systemd' | 'openrc';
   /** For images that are not ours (development): what cloud-init must add. Our own images have everything already. */
   packages?: string[];
-  /** sshd without PAM takes "!" in the password field for a locked account and refuses its keys too. "*" is no password either, but not locked. */
-  noPam?: true;
   /** More commands of the first boot, after SSH works. */
   firstBoot?: string[][];
 }
 
-const DEB: Family = { adminGroup: 'sudo', sshService: 'ssh', init: 'systemd', packages: ['openssh-server', 'unattended-upgrades'] };
-const RPM: Family = { adminGroup: 'wheel', sshService: 'sshd', init: 'systemd' };
+const DEB: Family = { adminGroup: 'sudo', sshService: 'ssh', packages: ['openssh-server', 'unattended-upgrades'] };
+const RPM: Family = { adminGroup: 'wheel', sshService: 'sshd' };
 
 export interface System {
   /** Shown in the portal: name up to 60 characters, note up to 200, plain text. */
@@ -46,7 +43,6 @@ export const SYSTEMS: Record<string, System> = {
     family: { ...RPM, firstBoot: [['pacman-key', '--init'], ['pacman-key', '--populate']] },
     login: 'No automatic updates here. About once a week, and before you install something: sudo pacman -Syu',
   },
-  'alpine-3.23': { name: 'Alpine Linux 3.23', note: 'Tiny; known from containers. Uses musl and OpenRC, so some programs made for other systems do not run. Installs updates by itself. Packages: apk.', family: { adminGroup: 'wheel', sshService: 'sshd', init: 'openrc', noPam: true } },
   kali: {
     name: 'Kali Linux (small)', note: `${ETHICS} No tools inside yet: apt. No automatic updates: "sudo apt full-upgrade".`, family: { ...DEB, packages: ['openssh-server'] },
     login: `${ETHICS}\nNo automatic updates here. About once a week: sudo apt update && sudo apt full-upgrade`,

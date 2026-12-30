@@ -31,7 +31,7 @@ npm run demo              # rent, look, stop, start, delete: every call and its 
 dev/test-pg.sh stop
 ```
 
-The demo runs the real service with a pretended Incus, so **no machine is made**. For real machines on a Linux laptop with KVM, `dev/test-machine.sh` makes a throwaway Debian VM and installs everything in it with the same scripts as on a server (4 GB of memory, up to 30 GB of disk, 30 to 60 minutes, most of it for the images of nine systems):
+The demo runs the real service with a pretended Incus, so **no machine is made**. For real machines on a Linux laptop with KVM, `dev/test-machine.sh` makes a throwaway Debian VM and installs everything in it with the same scripts as on a server (4 GB of memory, up to 30 GB of disk, 30 to 60 minutes, most of it for the images of eight systems):
 
 ```sh
 dev/test-machine.sh create     # needs qemu and genisoimage, no root
@@ -49,7 +49,8 @@ dev/test-machine.sh destroy
 - **A guard** ([`deploy/walls.sh`](deploy/walls.sh)) watches the firewall rules. If something removes them, it blocks the student network, restores the rules, and only then opens it again.
 - **Nothing is half done.** The wish is stored first; a loop finishes what a crash interrupted. Repeating a call is harmless, and a deleted id never comes back.
 - **Not oversold.** Plans may promise 80 % of memory and disk, and there is a maximum number of machines. Then the answer is "full".
-- **Nine systems to choose from:** see below. [`src/systems.ts`](src/systems.ts) holds what differs between them; the walls, the limits and "no key: no login" are the same for all.
+- **Eight systems to choose from:** see below. [`src/systems.ts`](src/systems.ts) holds what differs between them; the walls, the limits and "no key: no login" are the same for all.
+- **Sleep:** a machine nobody uses for an hour is stopped and gives its memory back. The files stay, and a start wakes it.
 - **Abuse:** machines that look like mining or scanning are reported to the admins. The service never stops one by itself.
 
 ### The systems
@@ -58,7 +59,6 @@ dev/test-machine.sh destroy
 |---|---|---|
 | Ubuntu 24.04, Debian 13, Debian 12 | by themselves | apt |
 | Fedora 44, AlmaLinux 9 | by themselves | dnf |
-| Alpine 3.23 | by themselves | apk |
 | Arch, openSUSE Tumbleweed | by hand, said at login | pacman, zypper |
 | Kali, the small base without attack tools | by hand, said at login | apt |
 
@@ -74,9 +74,11 @@ All need a bearer token (audience `urn:crisper:rental`, scope `rental:backend`) 
 |---|---|
 | `GET /v1/images` | The systems to choose from: `{"items": [{"id", "name", "note"}]}` |
 | `PUT /v1/rentals/{id}` | Create or change it, body `{"owner_sub", "plan", "spec": {"image", "ssh_public_key"}}` |
-| `GET /v1/rentals/{id}` | `{"state", "endpoints", "message"}`, state `pending`, `running`, `suspended`, `failed` or `deleted`. The endpoint holds the finished `ssh` command |
-| `POST /v1/rentals/{id}/suspend`, `/resume`, `/restart` | Stop and keep the disk, start again, restart |
-| `DELETE /v1/rentals/{id}` | Delete the machine with its disk |
+| `GET /v1/rentals/{id}` | `{"state", "endpoints", "message", "reason", "idle_since", "sleeps_at"}`, state `pending`, `running`, `suspended`, `failed` or `deleted`. The endpoint holds the finished `ssh` command |
+| `POST /v1/rentals/{id}/suspend`, `/start` (or `/resume`), `/restart` | Stop and keep the disk, start again, restart |
+| `POST /v1/rentals/{id}/export`, `GET .../exports/{export}` | A copy of the home folder, the list of packages and changed settings, at most 2 GB, kept 7 days |
+| `DELETE /v1/rentals/{id}` | Delete the machine with its disk; with `?permanent=true` older copies too |
+| `GET /v1/capabilities` | Says that public pages are locked |
 | `GET /v1/usage?since=...` | What each rental used, for the bill |
 
 When a state changes, the event `rental.state_changed` goes to RabbitMQ ([format](test/schemas)). It waits in the database while the broker is away. The service needs no right to create anything on the broker.

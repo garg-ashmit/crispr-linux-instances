@@ -14,6 +14,7 @@ export interface Operation {
   id: string;
   status: string;
   err: string;
+  metadata?: unknown;
 }
 
 export interface Instance {
@@ -82,8 +83,8 @@ export class Incus {
   }
 
   /** Wait for an async operation; throw if it failed. Asks in short slices, so no HTTP timeout cuts a long operation off. */
-  async wait(operation: string | undefined, timeoutSeconds = 120, signal?: AbortSignal): Promise<void> {
-    if (!operation) return;
+  async wait(operation: string | undefined, timeoutSeconds = 120, signal?: AbortSignal): Promise<unknown> {
+    if (!operation) return undefined;
     const deadline = Date.now() + timeoutSeconds * 1000;
     // The operation URL may carry a query of its own (?project=...).
     const url = new URL(operation, ORIGIN);
@@ -95,7 +96,7 @@ export class Incus {
           if (e instanceof IncusError && e.message === 'context deadline exceeded') return this.call<Operation>('GET', url.pathname + url.search, undefined, signal);
           throw e;
         });
-      if (op.status === 'Success') return;
+      if (op.status === 'Success') return op.metadata;
       if (op.status === 'Failure' || op.status === 'Cancelled') throw new IncusError(op.err || 'operation failed', 500);
       if (Date.now() >= deadline) throw new IncusError(`operation still ${op.status} after ${timeoutSeconds}s`, 504);
     }
@@ -229,6 +230,30 @@ export class Incus {
     }));
   }
 
+  /** Reads a file inside a machine as a stream. The machine decides what comes: the caller must limit it. */
+  async readFile(project: string, name: string, path: string, signal: AbortSignal): Promise<Readable> {
+    const res = await this.send('GET', `/1.0/instances/${encodeURIComponent(name)}/files?${this.q(project)}&path=${encodeURIComponent(path)}`, undefined, {}, signal);
+    if (res.statusCode !== 200 || res.headers['x-incus-type'] !== 'file') {
+      await this.answer(res);
+      throw new IncusError(`${path} is not a file`, 500);
+    }
+    return res.body;
+  }
+
+  /** Runs a program as root inside a running machine, without a terminal. With `output` Incus keeps what it prints for a moment: only for short answers. */
+  async exec(project: string, name: string, command: string[], o: { timeoutSeconds: number; output?: boolean; signal?: AbortSignal }): Promise<{ code: number; out: string }> {
+    const r = await this.call('POST', `/1.0/instances/${encodeURIComponent(name)}/exec?${this.q(project)}`,
+      { command, 'wait-for-websocket': false, interactive: false, 'record-output': !!o.output, environment: { PATH: '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin' } }, o.signal);
+    const meta = await this.wait(r.operation, o.timeoutSeconds, o.signal) as { return?: number; output?: Record<string, string> } | undefined;
+    let out = '';
+    for (const [fd, path] of Object.entries(meta?.output ?? {})) {
+      const url = `${path}?${this.q(project)}`;
+      if (fd === '1') out = await (await this.send('GET', url)).body.text();
+      await this.call('DELETE', url).catch(() => undefined);
+    }
+    return { code: meta?.return ?? -1, out };
+  }
+
   // --- capacity
 
   /** Bytes of memory the host has. */
@@ -248,32 +273,6 @@ export class Incus {
   async deleteSnapshot(project: string, name: string, snapshot: string): Promise<void> {
     const r = await this.call('DELETE', `/1.0/instances/${encodeURIComponent(name)}/snapshots/${encodeURIComponent(snapshot)}?${this.q(project)}`);
     await this.wait(r.operation);
-  }
-
-  // --- backups (exports)
-
-  private backups(project: string, name: string, backup = '', suffix = ''): string {
-    return `/1.0/instances/${encodeURIComponent(name)}/backups${backup && `/${backup}`}${suffix}?${this.q(project)}`;
-  }
-
-  async createBackup(project: string, name: string, backup: string, expiresAt: Date, signal: AbortSignal): Promise<void> {
-    const body = { name: backup, expires_at: expiresAt.toISOString(), instance_only: true, optimized_storage: false, compression_algorithm: 'gzip' };
-    const r = await this.call('POST', this.backups(project, name), body, signal);
-    await this.wait(r.operation, 4 * 3600, signal);
-  }
-
-  async deleteBackup(project: string, name: string, backup: string): Promise<void> {
-    try {
-      await this.wait((await this.call('DELETE', this.backups(project, name, backup))).operation);
-    } catch (e) {
-      if (!(e instanceof IncusError && e.code === 404)) throw e;
-    }
-  }
-
-  async readBackup(project: string, name: string, backup: string, signal: AbortSignal): Promise<Readable> {
-    const res = await this.send('GET', this.backups(project, name, backup, '/export'), undefined, {}, signal);
-    if (res.statusCode !== 200) await this.answer(res);
-    return res.body;
   }
 
   // --- network objects (bootstrap only)

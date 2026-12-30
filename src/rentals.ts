@@ -21,6 +21,11 @@ export interface RentalView {
   /** Common shape for all backends; empty unless the machine runs. */
   endpoints: { kind: 'ssh'; host: string; port: number; user: string; command: string }[];
   message: string;
+  /** Why the service stopped it by itself. */
+  reason: 'idle' | 'time_over' | null;
+  /** Nobody uses it since, and it is stopped then (UTC). null: not running, or sleep is off. */
+  idle_since: string | null;
+  sleeps_at: string | null;
   created_at: string | null;
   updated_at: string | null;
 }
@@ -45,11 +50,22 @@ export interface Hooks {
   cancelExport?: (rentalId: string) => Promise<void>;
 }
 
+/** From when a running machine counts as unused, and when it is stopped for it. */
+export function sleepTimes(inst: Instance, activeAt: Date | null, idleMinutes: number): { idle_since: string; sleeps_at: string } | undefined {
+  if (!idleMinutes || inst.status !== 'Running' || inst.config[KEY.desired] !== 'running') return undefined;
+  // A start from inside or by an admin counts as well, so that nobody is stopped right after it.
+  const since = Math.max(...[inst.created_at, inst.last_used_at, inst.config[KEY.startedAt], activeAt?.toISOString()].map((t) => Date.parse(t ?? '') || 0));
+  return { idle_since: new Date(since).toISOString(), sleeps_at: new Date(since + idleMinutes * 60_000).toISOString() };
+}
+
 /** Where Incus keeps the first host uid of a container. */
 const IDMAP = 'volatile.idmap.base';
 
 /** Longer than cloud-init needs to write its files on the first boot. */
 const FIRST_BOOT_MS = 120_000;
+
+/** What Incus says when the first process of a container was killed but its monitor still waits. */
+const lostInit = (e: unknown): boolean => e instanceof IncusError && /invalid pid|failed to retrieve pid/i.test(e.message);
 
 const MSG = {
   creating: 'The machine is being prepared and started.',
@@ -58,6 +74,9 @@ const MSG = {
   running: 'The machine is running.',
   suspended: 'The machine is stopped. Your files are kept.',
   stopping: 'The machine is stopping.',
+  died: 'The machine stopped working and is being started again. Your files are safe.',
+  idle: 'The machine sleeps because nobody used it. Your files are safe. Start it when you need it.',
+  timeOver: 'The time of this session is over. The machine was stopped; your files are safe.',
   deleting: 'The machine is being deleted.',
   deleted: 'The machine and its data were deleted.',
   gone: 'The machine no longer exists on the server.',
@@ -76,6 +95,8 @@ export class Rentals {
   private readonly locks = new Map<string, Promise<unknown>>();
   /** Work that goes on after the answer, so tests and shutdown can wait for it. */
   readonly background = new Set<Promise<unknown>>();
+  /** Last warning per rental. */
+  private readonly warned = new Map<string, string>();
   private lastCreate: Promise<unknown> = Promise.resolve();
   hooks: Hooks = {};
   readonly capacity: Capacity;
@@ -160,18 +181,19 @@ export class Rentals {
   private fromRow(r: RentalRow): RentalView {
     const deleting = r.deleting_at && r.state !== 'deleted';
     return {
-      rental_id: r.rental_id, backend: 'linux-instances', state: deleting ? 'pending' : r.state, endpoints: [], message: deleting ? MSG.deleting : r.reason,
+      rental_id: r.rental_id, backend: 'linux-instances', state: deleting ? 'pending' : r.state, endpoints: [], message: deleting ? MSG.deleting : r.reason, reason: null, idle_since: null, sleeps_at: null,
       created_at: r.created_at.toISOString(), updated_at: r.updated_at.toISOString(),
     };
   }
 
   private view(inst: Instance, row?: RentalRow): RentalView {
     const desired = inst.config[KEY.desired] ?? 'running';
+    const reason = desired === 'suspended' ? (inst.config[KEY.reason] || null) as RentalView['reason'] : null;
     const [state, message]: [RentalState, string] =
       row?.deleting_at ? ['pending', MSG.deleting]
       : inst.config[KEY.message] ? ['failed', inst.config[KEY.message]!]
       : desired === 'running' ? (inst.status === 'Running' ? ['running', MSG.running] : ['pending', MSG.creating])
-      : inst.status === 'Stopped' ? ['suspended', MSG.suspended] : ['pending', MSG.stopping];
+      : inst.status === 'Stopped' ? ['suspended', reason === 'idle' ? MSG.idle : reason === 'time_over' ? MSG.timeOver : MSG.suspended] : ['pending', MSG.stopping];
     const ip = inst.devices.eth0?.['ipv4.address'];
     return {
       rental_id: inst.config[KEY.rentalId]!,
@@ -181,6 +203,8 @@ export class Rentals {
         ? [{ kind: 'ssh', host: ip, port: 22, user: STUDENT_USER, command: `ssh -J ${this.cfg.bastionUser}@${this.cfg.bastionHost} ${STUDENT_USER}@${ip}` }]
         : [],
       message,
+      reason,
+      ...(sleepTimes(inst, row?.active_at ?? null, this.cfg.idleMinutes) ?? { idle_since: null, sleeps_at: null }),
       created_at: inst.created_at,
       updated_at: inst.config[KEY.updatedAt] ?? inst.created_at,
     };
@@ -188,8 +212,8 @@ export class Rentals {
 
   /** The machine as it is now, announced if its state changed. */
   private async settle(inst: Instance): Promise<RentalView> {
-    const v = this.view(await this.incus.getInstance(inst.project, inst.name) ?? inst);
-    await this.store.announce(v.rental_id, inst.config[KEY.ownerSub]!, v.state, v.message);
+    const v = this.view(await this.incus.getInstance(inst.project, inst.name) ?? inst, await this.store.rental(inst.config[KEY.rentalId]!));
+    await this.store.announce(v.rental_id, inst.config[KEY.ownerSub]!, v.state, v.reason ?? v.message);
     return v;
   }
 
@@ -313,7 +337,7 @@ export class Rentals {
         profiles: [],
         config: {
           ...instanceConfig(plan, this.settings()),
-          'cloud-init.user-data': userData(spec.ssh_public_key, spec.image),
+          'cloud-init.user-data': userData(spec.ssh_public_key, spec.image, this.cfg.idleMinutes),
           'boot.autostart': 'true',
           [KEY.rentalId]: rentalId,
           [KEY.ownerSub]: ownerSub,
@@ -390,12 +414,24 @@ export class Rentals {
     return this.change('suspend', rentalId, async () => this.suspendNow(await this.mustFind(rentalId)));
   }
 
-  private async suspendNow(inst: Instance): Promise<RentalView> {
+  /** Stops a machine that nobody uses, unless somebody came back since the caller looked. */
+  sleep(rentalId: string): Promise<RentalView | undefined> {
+    return this.locked(rentalId, async () => {
+      const inst = await this.incus.findInstance(instanceName(rentalId));
+      const times = inst && sleepTimes(inst, (await this.store.rental(rentalId))?.active_at ?? null, this.cfg.idleMinutes);
+      if (!times || Date.parse(times.sleeps_at) > Date.now()) return undefined;
+      return this.suspendNow(inst, 'idle');
+    });
+  }
+
+  private async suspendNow(inst: Instance, reason: 'idle' | 'time_over' | '' = ''): Promise<RentalView> {
     const rentalId = inst.config[KEY.rentalId]!;
-    await this.incus.patchInstance(inst.project, inst.name, { config: { [KEY.desired]: 'suspended', 'boot.autostart': 'false', [KEY.updatedAt]: new Date().toISOString() } });
+    await this.incus.patchInstance(inst.project, inst.name, { config: {
+      [KEY.desired]: 'suspended', 'boot.autostart': 'false', [KEY.updatedAt]: new Date().toISOString(), [KEY.reason]: reason, [KEY.sleptAt]: reason === 'idle' ? new Date().toISOString() : '',
+    } });
     await this.clearMessage(inst);
     await this.stop(inst);
-    this.log.info({ rental_id: rentalId, sub: inst.config[KEY.ownerSub], action: 'suspend' }, 'rental suspended');
+    this.log.info({ rental_id: rentalId, sub: inst.config[KEY.ownerSub], action: 'suspend', reason }, 'rental suspended');
     try {
       return await this.settle(inst);
     } catch (err) {
@@ -412,8 +448,18 @@ export class Rentals {
       const now = new Date().toISOString();
       // A repeated resume must not extend plan.max_runtime_seconds.
       const again = inst.config[KEY.desired] === 'running' && !inst.config[KEY.message];
-      await this.capacity.reserve(rentalId, need(JSON.parse(inst.config[KEY.plan]!) as Plan, true), () =>
-        this.incus.patchInstance(inst.project, inst.name, { config: { [KEY.desired]: 'running', 'boot.autostart': 'true', [KEY.updatedAt]: now, ...(again ? {} : { [KEY.startedAt]: now }) } }));
+      // Sleep stops the clock of a session, it does not wind it back.
+      const slept = Date.parse(inst.config[KEY.sleptAt] ?? '');
+      const started = slept ? new Date(Date.parse(inst.config[KEY.startedAt]!) + Date.now() - slept).toISOString() : now;
+      try {
+        await this.capacity.reserve(rentalId, need(JSON.parse(inst.config[KEY.plan]!) as Plan, true), () => this.incus.patchInstance(inst.project, inst.name, {
+          config: { [KEY.desired]: 'running', 'boot.autostart': 'true', [KEY.updatedAt]: now, [KEY.reason]: '', [KEY.sleptAt]: '', ...(again ? {} : { [KEY.startedAt]: started }) },
+        }));
+      } catch (e) {
+        if (e instanceof PolicyError && e.code === 'full') throw new Conflict('All places for running machines are taken at the moment. Your files are safe. Try again in a few minutes.', 'full');
+        throw e;
+      }
+      await this.store.touch([rentalId]).catch(() => undefined);
       await this.clearMessage(inst);
       this.log.info({ rental_id: rentalId, sub: inst.config[KEY.ownerSub], action: 'resume' }, 'rental resumed');
       return inst.status === 'Running' ? this.settle(inst) : this.start(inst);
@@ -442,7 +488,7 @@ export class Rentals {
     if (!row) {
       const inst = await this.incus.findInstance(instanceName(rentalId));
       if (!inst) {
-        return { rental_id: rentalId, backend: 'linux-instances', state: 'deleted', endpoints: [], message: MSG.deleted, created_at: null, updated_at: null };
+        return { rental_id: rentalId, backend: 'linux-instances', state: 'deleted', endpoints: [], message: MSG.deleted, reason: null, idle_since: null, sleeps_at: null, created_at: null, updated_at: null };
       }
       await this.settle(inst);
       row = await this.store.rental(rentalId);
@@ -450,6 +496,8 @@ export class Rentals {
     if (row!.state === 'deleted') return this.fromRow(row!);
     // From here on the reconcile loop finishes the job even if this process dies.
     await this.store.markDeleting(rentalId);
+    // An export of a stopped machine holds the lock.
+    await this.hooks.cancelExport?.(rentalId);
     return this.change('delete', rentalId, () => this.deleteNow(rentalId, row!.owner_sub));
   }
 
@@ -476,8 +524,19 @@ export class Rentals {
   }
 
   private async stop(inst: Instance, force = false): Promise<void> {
-    if ((await this.incus.getState(inst.project, inst.name))?.status === 'Stopped') return;
+    let dead = false;
+    try {
+      if ((await this.incus.getState(inst.project, inst.name))?.status === 'Stopped') return;
+    } catch (e) {
+      if (!lostInit(e)) throw e;
+      dead = true;
+    }
     await this.sample(inst);
+    if (dead) {
+      // Nobody is left inside to shut down in order. If Incus cannot do it either, deploy/walls.sh ends what is left and the loop comes back.
+      await this.incus.setState(inst.project, inst.name, 'stop', { force: true, timeout: 10 });
+      return;
+    }
     try {
       await this.incus.setState(inst.project, inst.name, 'stop', force ? { force, timeout: 10 } : { timeout: 30 });
     } catch (e) {
@@ -486,6 +545,44 @@ export class Rentals {
     }
     // Closes the running period, so the time until the next start is not counted.
     await this.sample(inst);
+  }
+
+  /** Works on a machine that must run for it: one that is stopped is started for that long, and nothing else happens to it meanwhile. */
+  async awake<T>(rentalId: string, fn: (inst: Instance) => Promise<T>): Promise<T> {
+    const inst = await this.mustFind(rentalId);
+    if (inst.status === 'Running') return fn(inst);
+    return this.locked(rentalId, async () => {
+      const now = await this.mustFind(rentalId);
+      if (now.status === 'Running') return fn(now);
+      await this.capacity.reserve(rentalId, need(JSON.parse(now.config[KEY.plan]!) as Plan, true), () => this.incus.setState(now.project, now.name, 'start'));
+      try {
+        return await fn(now);
+      } finally {
+        await this.stop(now);
+      }
+    });
+  }
+
+  private async isDead(inst: Instance): Promise<boolean> {
+    try {
+      await this.incus.getState(inst.project, inst.name);
+      return false;
+    } catch (e) {
+      if (lostInit(e)) return true;
+      throw e;
+    }
+  }
+
+  /** Tells everybody who is logged in that the session ends soon: once 15 and once 5 minutes before. */
+  private async warn(inst: Instance, maxSeconds: number): Promise<void> {
+    const id = inst.config[KEY.rentalId]!;
+    const end = Date.parse(inst.config[KEY.startedAt]!) + maxSeconds * 1000;
+    const step = [5, 15].find((m) => end - Date.now() <= m * 60_000 && maxSeconds > m * 60);
+    const key = `${end} ${step}`;
+    if (!step || this.warned.get(id) === key) return;
+    this.warned.set(id, key);
+    const text = `This session ends in about ${Math.max(1, Math.round((end - Date.now()) / 60_000))} minutes. Then the machine is stopped. Save your work; files stay.`;
+    await this.incus.exec(inst.project, inst.name, ['wall', text], { timeoutSeconds: 10 }).catch((err: unknown) => this.log.warn({ err, rental_id: id }, 'the student could not be warned'));
   }
 
   private async sample(inst: Instance): Promise<void> {
@@ -561,12 +658,19 @@ export class Rentals {
         }
       } else if (max && Date.now() - Date.parse(inst.config[KEY.startedAt]!) > max * 1000) {
         this.log.info(ids, 'maximum runtime reached');
-        await this.suspendNow(inst);
+        await this.suspendNow(inst, 'time_over');
         return;
       } else if (inst.status === 'Stopped') {
         await this.start(inst, false);
         return;
-      }
+      } else if (inst.status === 'Error' || (inst.status === 'Running' && await this.isDead(inst))) {
+        // Its first process is gone, so nothing works in it any more: once off and on.
+        this.log.error(ids, 'the machine has died; starting it again');
+        await this.store.announce(ids.rental_id!, ids.sub!, 'pending', MSG.died);
+        await this.stop(inst, true);
+        await this.start(inst, false);
+        return;
+      } else if (max) await this.warn(inst, max);
     }
     await this.installKey(inst);
     await this.settle(inst);

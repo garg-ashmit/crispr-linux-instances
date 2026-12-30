@@ -8,7 +8,7 @@ const good = {
 
 describe('settings', () => {
   it('disk speed has a limit unless it is switched off on purpose', () => {
-    expect(loadConfig(good)).toMatchObject({ diskRead: '150iops', diskWrite: '100iops', abuse: { packetsPerSecond: 40 } });
+    expect(loadConfig(good)).toMatchObject({ diskRead: '40MB', diskWrite: '20MB', abuse: { packetsPerSecond: 40 } });
     expect(loadConfig({ ...good, DISK_READ_LIMIT: '300iops', DISK_WRITE_LIMIT: 'none' })).toMatchObject({ diskRead: '300iops', diskWrite: undefined });
     for (const v of ['50', '0MB', '50MB,300iops', 'fast']) expect(() => loadConfig({ ...good, DISK_WRITE_LIMIT: v })).toThrow('DISK_WRITE_LIMIT');
   });

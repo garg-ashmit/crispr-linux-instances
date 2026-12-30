@@ -59,8 +59,12 @@ export class Capacity {
       const others = reserved(instances, rentalId);
       const all = reserved(instances);
       const machines = instances.filter((i) => i.config[KEY.rentalId]);
-      if (machines.length >= this.cfg.capacity.maxMachines && !machines.some((i) => i.config[KEY.rentalId] === rentalId)) {
-        this.log.warn({ rental_id: rentalId, kind: 'machines', limit: this.cfg.capacity.maxMachines }, 'the host is full');
+      const { maxMachines, maxRented } = this.cfg.capacity;
+      const own = machines.find((i) => i.config[KEY.rentalId] === rentalId);
+      const awake = machines.filter((i) => i.config[KEY.desired] === 'running');
+      const kind = !own && machines.length >= maxRented ? 'rented' : want.memoryMib > 0 && !awake.includes(own!) && awake.length >= maxMachines ? 'awake' : undefined;
+      if (kind) {
+        this.log.warn({ rental_id: rentalId, kind, limit: kind === 'rented' ? maxRented : maxMachines }, 'the host is full');
         throw full();
       }
       for (const k of ['memoryMib', 'storageGib'] as const) {

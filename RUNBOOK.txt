@@ -23,9 +23,13 @@ HOW IT MAPS
 
 BACKGROUND LOOPS (one active copy, by a PostgreSQL session lock)
   capacity 5 min      room on the host; removes the oldest day of snapshots when the pool is 85 % full
-  reconcile 30 s      finishes interrupted creates and deletes, restarts machines switched off from inside, stops suspended ones, max_runtime_seconds
+  reconcile 30 s      finishes interrupted creates and deletes, restarts machines switched off from inside, stops suspended ones and those past max_runtime_seconds
+                      (with a warning inside 15 and 5 minutes before), starts a machine again whose first process has died
+  sleep 1 min         stops machines nobody used for IDLE_MINUTES (60; 0 = off): no login through the jump host, processor below 2 % of the plan, hardly
+                      any traffic. The disk stays; POST start wakes it. When this cannot be measured, nobody is stopped.
   metering 5 min      usage samples; reports machines that look like mining or scanning (log + rental_abuse_suspects). It never suspends by itself.
-  exports 5 s         one export at a time: Incus backup -> exports bucket -> backup removed. Kept 7 days.
+  exports 5 s         one export at a time: home folder without caches, list of packages, changed settings -> exports bucket. At most 2 GB, kept 7 days.
+                      Written to the machine's own disk first. A stopped machine is started for it and stopped again.
   outbox 1 s          rental.state_changed to RabbitMQ. We create nothing there and listen to nothing. When the broker or its exchange crisper.events is
                       missing: wait 5 s, then twice as long each time, up to a minute; the events stay in the database.
   bastion 10 s        key list of the jump host
@@ -36,10 +40,10 @@ BACKGROUND LOOPS (one active copy, by a PostgreSQL session lock)
 SYSTEMS
   Offered = in the setting IMAGES and the image is on this machine. GET /v1/images shows them in the order of src/systems.ts.
   Add one that the table knows: put {"alias":"crisper/<id>"} for it into IMAGES (sudo deploy/set-env.sh IMAGES), then sudo deploy/setup-students.sh.
-  Take one away: out of IMAGES. Machines that exist keep it. A new release (alpine-3.24, say): a new line in src/systems.ts, build-images.sh and
-  make-env.sh, then dev/test-machine.sh systems <id>. Look twice a year: Fedora gets updates for 13 months only, a numbered Alpine for two years.
-  Updates: Ubuntu, Debian, Fedora, AlmaLinux and Alpine by themselves. Arch, Tumbleweed and Kali not: a large change could break a machine at night.
-  Room: a new machine uses about 0.1 GB (Alpine) to 1 GB (Arch). Plans with less than 5 GB of disk are tight for everything but Alpine.
+  Take one away: out of IMAGES. Machines that exist keep it. A new release (debian-14, say): a new line in src/systems.ts, build-images.sh and
+  make-env.sh, then dev/test-machine.sh systems <id>. Look twice a year: Fedora gets updates for 13 months only.
+  Updates: Ubuntu, Debian, Fedora and AlmaLinux by themselves. Arch, Tumbleweed and Kali not: a large change could break a machine at night.
+  Room: a new machine uses about 0.4 GB (Tumbleweed) to 1 GB (Arch). Plans with less than 5 GB of disk are tight.
 
 SECURITY MODEL
   Machine   unprivileged container under AppArmor with its own host uid range, no nesting, no Incus socket; CPU, memory, process, disk and network limits.
@@ -55,10 +59,13 @@ SECURITY MODEL
             firewall as a table "inet guard" in /etc/nftables.conf and that table is gone, the file is loaded again.
   Shared    kernel limits, open connections (4000 per machine) and DNS questions (30 per second) are set by host-setup.sh, so that one student
             cannot use up what all share.
-  Disk      each machine gets 150 reads and 100 writes per second (DISK_READ_LIMIT, DISK_WRITE_LIMIT), made for turning disks, where many small
-            accesses hurt more than large ones. On fast disks a speed such as 50MB is kinder. Incus 6.0 takes one of the two.
+  Disk      each machine reads 40 MB and writes 20 MB per second (DISK_READ_LIMIT, DISK_WRITE_LIMIT). Incus 6.0 takes a speed or operations, not
+            both; for a speed crisper-walls adds 640 reads and 400 writes per second. "100iops" alone makes large files slow: 7 MB per second.
+  Memory    crisper-walls puts a brake (memory.high) at 85 % of each limit, and host-setup.sh keeps little unwritten data. Without them a big file on
+            a limited disk fills the memory and the kernel kills the machine. If its first process dies all the same and Incus waits for it for
+            ever, crisper-walls ends the rest after two minutes and the loop starts the machine again.
             A change counts for new machines, and for others with their next change of plan.
-  Room      plans may promise 80 % of memory and of the pool, and there are at most MAX_MACHINES machines (15). Then the answer is "full".
+  Room      plans may promise 80 % of memory and of the pool, at most MAX_MACHINES machines run (15) and MAX_RENTED exist (twice that). Then the answer is "full".
   Incus     whoever holds the socket is as good as root on the host. The Incus HTTPS API stays OFF.
 
 DEVELOP
@@ -67,7 +74,8 @@ DEVELOP
   On a broker of your own: AMQP_DECLARE=true makes the exchange. Refused outside ENV_NAME=dev.
   A whole machine in a throw-away VM (plain qemu, no root; 4 GiB RAM, up to 30 GiB disk). The workflow "machine", started by hand, does the same:
     dev/test-machine.sh create;  dev/test-machine.sh install;  dev/test-machine.sh rehearsal;  dev/test-machine.sh test;  dev/test-machine.sh destroy
-  Every operating system: dev/test-machine.sh systems, or only some: dev/test-machine.sh systems kali archlinux.   Abuse detection, 12 minutes: ABUSE=1 dev/test-machine.sh test abuse
+  Every operating system: dev/test-machine.sh systems, or only some: dev/test-machine.sh systems kali archlinux.
+  Abuse detection, 12 minutes: ABUSE=1 dev/test-machine.sh test abuse.   Memory and disk with one big file, 30 minutes: dev/test-machine.sh pressure
 
 START FROM NOTHING   (every step is safe to repeat; about 15 minutes, and 2 to 5 more for each operating system)
   Needs: an empty Debian 13 machine, no Docker, no swap; an EMPTY second disk for the students' machines (here /dev/sdb); internet by 80 and 443.
@@ -88,7 +96,6 @@ START FROM NOTHING   (every step is safe to repeat; about 15 minutes, and 2 to 5
   6. Give /etc/crisper/linux-instances/tls/tls.crt (not the key) to rental-service: NODE_EXTRA_CA_CERTS there, address https://<this machine>:8443.
   7. Events:  sudo deploy/set-env.sh AMQP_URL   (hidden). The user needs: configure nothing, write crisper.events with the key rental.state_changed, read nothing. Until then they wait in the database; rental-service also asks every minute.
      Exports are OFF until these are set: S3_ENDPOINT, S3_ACCESS_KEY, S3_SECRET_KEY the same way. Until then they answer 501 "exports_off".
-     An export is first written to /var/lib/incus/backups: that disk needs as much free space as the biggest plan.
   8. Proof before any student gets in: the live tests on this machine (test/live; how: dev/test-machine.sh, functions prepare and run_tests).
 
 SETTINGS   /etc/crisper/linux-instances/app.env, root only. All of them with example values: .env.example. Change one: sudo deploy/set-env.sh NAME
@@ -117,7 +124,7 @@ BACKUP AND RESTORE
 WHAT WE STORE ABOUT PEOPLE
   User id (no name, no mail), public SSH key, plan and usage per rental (usage 90 days, events 14 days, the bare list of rentals for good, so that a
   deleted id never comes back). The jump host's log: time, source address, key fingerprint. Logs are kept 30 days.
-  One person: the core sends DELETE for each rental; machine, disk and snapshots go at once, finished exports after 7 days, log lines after 30.
+  One person: the core sends DELETE for each rental; machine, disk and snapshots go at once, finished exports after 7 days (DELETE ...?permanent=true: at once), log lines after 30.
 
 VIRTUAL MACHINES
   Keep ALLOW_VMS=0. They need KVM and are not finished: their usage is not measured correctly yet.

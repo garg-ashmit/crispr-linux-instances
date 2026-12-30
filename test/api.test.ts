@@ -14,6 +14,7 @@ import { Incus } from '../src/incus/client.js';
 import { KEY, instanceName, projectName } from '../src/incus/policy.js';
 import { Rentals } from '../src/rentals.js';
 import type { Store } from '../src/store.js';
+import { Sleep } from '../src/sleep.js';
 import { reading } from '../src/usage.js';
 import { FakeIncus } from './fake-incus.js';
 import { ISSUER, freshStore, issuerKeys, newOwner, newRental, plan, sshKey } from './helpers.js';
@@ -211,11 +212,11 @@ describe('lifecycle', () => {
     expect((await put(id, { ...b, plan: plan({ memory_mib: 2048 }) })).statusCode).toBe(202);
     expect(machine(id).config['limits.memory']).toBe('2048MiB');
     expect(machine(id).devices.eth0!['ipv4.address']).toBe('10.210.0.16');
-    expect(machine(id).devices.root).toMatchObject({ 'limits.read': '150iops', 'limits.write': '100iops' });
+    expect(machine(id).devices.root).toMatchObject({ 'limits.read': '40MB', 'limits.write': '20MB' });
     await post(id, 'restart');
     await post(id, 'suspend');
     await post(id, 'resume');
-    expect(machine(id).devices.root).toMatchObject({ 'limits.read': '150iops', 'limits.write': '100iops' });
+    expect(machine(id).devices.root).toMatchObject({ 'limits.read': '40MB', 'limits.write': '20MB' });
     expect((await put(id, { ...b, plan: plan({ storage_gib: 5 }) })).statusCode).toBe(409);
   });
 
@@ -476,7 +477,7 @@ describe('usage', () => {
 });
 
 describe('exports', () => {
-  it('stores the backup in the bucket, reports it, and removes the copy on the host', async () => {
+  it('stores the copy in the bucket, reports it, and removes it from the machine', async () => {
     const { id } = await rent();
     const x = (await post(id, 'export')).json();
     expect(x.state).toBe('running');
@@ -484,9 +485,9 @@ describe('exports', () => {
     await exports.step();
     const g = (await get(id, `/exports/${x.export_id}`)).json();
     expect(g).toMatchObject({ export_id: x.export_id, state: 'ready', bucket: 'exports', bytes: 3_000_000 });
-    expect(g.key).toMatch(new RegExp(`^test/linux-instances/${id}/[0-9a-f-]+\\.tar\\.gz$`));
+    expect(g.key).toMatch(new RegExp(`^test/linux-instances/${id}/[0-9a-f-]+\\.tar\\.zst$`));
     expect(objects.all.get(g.key)).toBe(3_000_000);
-    expect(machine(id).backups.size).toBe(0);
+    expect(fake.execs).toEqual([`${instanceName(id)}: copy`, `${instanceName(id)}: rm -rf /var/tmp/.crisper-copy.tar.zst`]);
     // The student may still fetch it after deleting the machine; another rental may not see it.
     await del(id);
     expect((await get(id, `/exports/${x.export_id}`)).json().state).toBe('ready');
@@ -497,14 +498,15 @@ describe('exports', () => {
     expect((await get(id, `/exports/${x.export_id}`)).statusCode).toBe(404);
   });
 
-  it.each(['failBackup', 'cutBackup'] as const)('%s: fails, stores nothing, and can be tried again', async (what) => {
+  it.each(['script', 'stream'] as const)('a fault in the %s: fails, stores nothing, and can be tried again', async (what) => {
     const { id } = await rent();
-    fake[what] = true;
+    if (what === 'script') fake.copyCode = 6; else fake.cutCopy = true;
     const x = (await post(id, 'export')).json();
     await expect(exports.step()).rejects.toThrow();
     expect((await get(id, `/exports/${x.export_id}`)).json().state).toBe('failed');
     expect(objects.all.size).toBe(0);
-    fake[what] = false;
+    fake.copyCode = 0;
+    fake.cutCopy = false;
     const y = (await post(id, 'export')).json();
     expect(y.export_id).not.toBe(x.export_id);
     await exports.step();
@@ -513,14 +515,171 @@ describe('exports', () => {
 
   it('a delete cancels a running export', async () => {
     const { id } = await rent();
-    fake.holdBackups = true;
+    fake.holdCopies = true;
     const x = (await post(id, 'export')).json();
     const step = exports.step();
-    await expect.poll(() => fake.calls.some((c) => c.startsWith('POST') && c.endsWith('/backups'))).toBe(true);
+    await expect.poll(() => fake.execs.length).toBe(1);
     expect((await del(id)).json().state).toBe('deleted');
     await step;
     expect((await get(id, `/exports/${x.export_id}`)).json().state).toBe('failed');
     expect(objects.all.size).toBe(0);
+  });
+
+  it('too big: the student reads why, and it is not a fault of the service', async () => {
+    const { id } = await rent();
+    fake.copyCode = 3;
+    const x = (await post(id, 'export')).json();
+    await exports.step();
+    expect((await get(id, `/exports/${x.export_id}`)).json()).toMatchObject({ state: 'failed', message: expect.stringContaining('more than 2 GB') });
+  });
+
+  it('a stopped machine runs for its copy only, also when it is deleted meanwhile', async () => {
+    const { id } = await rent();
+    await post(id, 'suspend');
+    await post(id, 'export');
+    await exports.step();
+    expect(objects.all.size).toBe(1);
+    expect(machine(id).status).toBe('Stopped');
+    expect((await get(id)).json().state).toBe('suspended');
+    fake.holdCopies = true;
+    await post(id, 'export');
+    const step = exports.step();
+    await expect.poll(() => fake.execs.filter((e) => e.endsWith('copy')).length).toBe(2);
+    expect((await del(id)).json().state).toBe('deleted');
+    await step;
+    expect(objects.all.size).toBe(1);
+  });
+
+  it('delete permanently leaves no copy, not even an older one', async () => {
+    const { id } = await rent();
+    await post(id, 'export');
+    await exports.step();
+    expect(objects.all.size).toBe(1);
+    expect((await app.inject({ method: 'DELETE', url: `/v1/rentals/${id}?permanent=true`, headers: auth })).json().state).toBe('deleted');
+    expect(objects.all.size).toBe(0);
+  });
+});
+
+describe('sleep, time limit and dead machines', () => {
+  const HOUR = 3_600_000;
+  const sleeper = () => new Sleep(incus, store, rentals, cfg, app.log);
+  /** Unused since `ms` ago, with one quiet reading. */
+  const quiet = async (id: string, ms: number, cpu = 1e9) => {
+    const past = new Date(Date.now() - ms).toISOString();
+    Object.assign(machine(id), { created_at: past, last_used_at: past, usage: { cpu, memory: 1, tx: 1000, txp: 20, rxp: 20 } });
+    machine(id).config[KEY.startedAt] = past;
+    await store.pool.query('UPDATE rentals SET active_at = $2 WHERE rental_id = $1', [id, past]);
+    await store.addUsage([reading({ ...(await incus.withState((await incus.findInstance(instanceName(id)))!)) })]);
+  };
+
+  it('stops a machine nobody uses, says so, and a start wakes it', async () => {
+    const { id } = await rent();
+    await quiet(id, 30 * 60_000);
+    await sleeper().pass();
+    const v = (await get(id)).json();
+    expect(v.state).toBe('running');
+    expect(Date.parse(v.sleeps_at) - Date.parse(v.idle_since)).toBe(HOUR);
+    await quiet(id, HOUR + 1000);
+    await sleeper().pass();
+    expect((await get(id)).json()).toMatchObject({ state: 'suspended', reason: 'idle', idle_since: null, sleeps_at: null, message: expect.stringContaining('sleeps') });
+    const { rows } = await store.pool.query('SELECT payload FROM outbox ORDER BY n DESC LIMIT 1');
+    expect(rows[0].payload.data).toMatchObject({ state: 'suspended', reason: 'idle' });
+    await rentals.reconcileOnce();
+    expect(machine(id).status).toBe('Stopped');
+    expect((await post(id, 'start')).json()).toMatchObject({ state: 'running', reason: null });
+    await sleeper().pass();
+    expect(machine(id).status).toBe('Running');
+  });
+
+  it('a login, a running job or a missing reading keeps it awake; 0 switches sleep off', async () => {
+    const { id } = await rent();
+    cfg.bastionInstance = 'bastion';
+    await quiet(id, 2 * HOUR);
+    fake.connections = `0 0 10.210.0.2:51000 ${machine(id).devices.eth0!['ipv4.address']}:22\n`;
+    await sleeper().pass();
+    expect(machine(id).status).toBe('Running');
+    fake.connections = '';
+    await quiet(id, 2 * HOUR, 2 * 3600 * 1e9 * 0.2);
+    await sleeper().pass();
+    expect(machine(id).status).toBe('Running');
+    await quiet(id, 2 * HOUR);
+    await store.pool.query('TRUNCATE usage_samples');
+    await sleeper().pass();
+    expect(machine(id).status).toBe('Running');
+    await quiet(id, 2 * HOUR);
+    cfg.idleMinutes = 0;
+    await sleeper().pass();
+    expect(machine(id).status).toBe('Running');
+  });
+
+  it('sleep stops the clock of a session but does not wind it back', async () => {
+    const { id } = await rent({ plan: plan({ max_runtime_seconds: 7200 }) });
+    await quiet(id, HOUR + 60_000);
+    await sleeper().pass();
+    machine(id).config[KEY.sleptAt] = new Date(Date.now() - 5 * HOUR).toISOString();
+    machine(id).config[KEY.startedAt] = new Date(Date.now() - 6 * HOUR).toISOString();
+    await post(id, 'start');
+    expect(Math.round((Date.now() - Date.parse(machine(id).config[KEY.startedAt]!)) / 60_000)).toBe(60);
+  });
+
+  it('warns 15 and 5 minutes before the end, once each, and then stops with a reason', async () => {
+    const { id } = await rent({ plan: plan({ max_runtime_seconds: 3600 }) });
+    const left = async (min: number) => { machine(id).config[KEY.startedAt] = new Date(Date.now() - HOUR + min * 60_000).toISOString(); await rentals.reconcileOnce(); };
+    await left(20);
+    expect(fake.execs).toEqual([]);
+    await left(14);
+    await rentals.reconcileOnce();
+    expect(fake.execs).toEqual([expect.stringContaining('ends in about 14 minutes')]);
+    await left(4);
+    expect(fake.execs).toHaveLength(2);
+    await left(0);
+    expect((await get(id)).json()).toMatchObject({ state: 'suspended', reason: 'time_over' });
+  });
+
+  it('starts a machine again whose first process is dead, also when Incus needs more than one attempt', async () => {
+    const { id } = await rent();
+    const { pid } = machine(id);
+    fake.dead.add(instanceName(id));
+    fake.stuck = 1;
+    await expect(rentals.reconcileOnce()).rejects.toThrow('timed out');
+    expect((await states(id)).at(-1)).toBe('pending');
+    await rentals.reconcileOnce();
+    expect(machine(id).pid).not.toBe(pid);
+    expect((await get(id)).json().state).toBe('running');
+  });
+
+  it('deletes a dead machine', async () => {
+    const { id } = await rent();
+    fake.dead.add(instanceName(id));
+    fake.stuck = 1;
+    await del(id);
+    await settle();
+    await rentals.reconcileOnce();
+    expect((await get(id)).json().state).toBe('deleted');
+    expect(machine(id)).toBeUndefined();
+  });
+
+  it('counts machines that are awake, and all rented ones, separately', async () => {
+    cfg.capacity.maxMachines = 1;
+    cfg.capacity.maxRented = 2;
+    const a = await rent();
+    expect((await put(newRental(), body(newOwner()))).json().code).toBe('full');
+    await post(a.id, 'suspend');
+    const b = await rent();
+    const r = await post(a.id, 'start');
+    expect([r.statusCode, r.json().code]).toEqual([409, 'full']);
+    expect(r.json().title).toContain('Your files are safe');
+    await post(b.id, 'suspend');
+    expect((await put(newRental(), body(newOwner()))).json().code).toBe('full');
+    expect((await post(a.id, 'start')).json().state).toBe('running');
+  });
+
+  it('public pages are locked', async () => {
+    const c = (await app.inject({ url: '/v1/capabilities', headers: auth })).json();
+    expect(c.public_exposure).toBe(false);
+    const spec = (exposure: string) => ({ image: 'ubuntu-24.04', ssh_public_key: sshKey(), exposure });
+    expect((await put(newRental(), body(newOwner(), { spec: spec('public') }))).json()).toMatchObject({ status: 409, code: 'exposure_locked' });
+    expect((await put(newRental(), body(newOwner(), { spec: spec('campus') }))).statusCode).toBe(202);
   });
 });
 
@@ -605,8 +764,8 @@ describe('capacity of the host', () => {
     expect((await store.openRentals()).filter((r) => r.state === 'failed').map((r) => r.reason)).toEqual(Array(2).fill(expect.stringContaining('no room')));
   });
 
-  it('takes no more machines than MAX_MACHINES, stopped ones included, and leaves the others alone', async () => {
-    cfg.capacity.maxMachines = 2;
+  it('takes no more machines than MAX_RENTED, stopped ones included, and leaves the others alone', async () => {
+    cfg.capacity.maxRented = 2;
     const a = await rent();
     const b = await rent();
     await post(a.id, 'suspend');
@@ -674,15 +833,15 @@ describe('operating systems', () => {
   it('lists only what is in the settings and really on this machine', async () => {
     expect((await app.inject({ url: '/v1/images' })).statusCode).toBe(401);
     expect((await images()).map((i) => i.id)).toEqual(['ubuntu-24.04', 'debian-12']); // development: from a remote server
-    cfg.images = { kali: { alias: 'c/kali' }, 'debian-13': { alias: 'c/debian-13' }, 'alpine-3.23': { alias: 'c/alpine' } };
+    cfg.images = { kali: { alias: 'c/kali' }, 'debian-13': { alias: 'c/debian-13' }, 'fedora-44': { alias: 'c/fedora' } };
     fake.images = ['c/kali', 'c/debian-13', 'c/something-else'];
     const list = await images();
     expect(list.map((i) => i.id)).toEqual(['debian-13', 'kali']);
     expect(Object.keys(list[0]!)).toEqual(['id', 'name', 'note']);
     // The image is missing here: refused at once, and nothing is left behind.
-    const r = await put(newRental(), body(newOwner(), { spec: wish('alpine-3.23') }));
+    const r = await put(newRental(), body(newOwner(), { spec: wish('fedora-44') }));
     expect([r.statusCode, r.json().code]).toEqual([400, 'unknown_image']);
-    expect(r.json().title).toContain('"alpine-3.23" is not offered');
+    expect(r.json().title).toContain('"fedora-44" is not offered');
     for (const bad of ['windows', '../x', 'A', '', 7, undefined, '__proto__']) expect((await put(newRental(), body(newOwner(), { spec: wish(bad) }))).statusCode, String(bad)).toBe(400);
     expect(fake.instances.size).toBe(0);
   });

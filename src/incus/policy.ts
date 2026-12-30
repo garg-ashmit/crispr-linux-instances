@@ -47,6 +47,10 @@ export const KEY = {
   keyInstalled: 'user.crisper.ssh_key_installed',
   desired: 'user.crisper.desired',
   message: 'user.crisper.message',
+  /** Why we stopped it ourselves: "idle" or "time_over". Empty: the core asked for it. */
+  reason: 'user.crisper.reason',
+  /** When it went to sleep: that time does not count against plan.max_runtime_seconds. */
+  sleptAt: 'user.crisper.slept_at',
   /** Last create or resume: plan.max_runtime_seconds counts from here. */
   startedAt: 'user.crisper.started_at',
   updatedAt: 'user.crisper.updated_at',
@@ -152,6 +156,8 @@ export function checkSpec(raw: unknown): Spec {
   if (!raw || typeof raw !== 'object') throw new PolicyError('spec is required');
   const s = raw as Record<string, unknown>;
   if (typeof s.image !== 'string' || !/^[a-z0-9][a-z0-9.-]{1,39}$/.test(s.image)) throw new PolicyError('spec.image must be an id from GET /v1/images', 400, 'unknown_image');
+  if (s.exposure === 'public') throw new PolicyError('Public pages are not open yet. The machine can be made with exposure "campus".', 409, 'exposure_locked');
+  if (s.exposure !== undefined && s.exposure !== 'campus') throw new PolicyError('spec.exposure must be campus or public');
   return { image: s.image, ssh_public_key: checkSshKey(s.ssh_public_key) };
 }
 
@@ -160,7 +166,7 @@ export interface InstanceSettings {
   storagePool: string;
   snapshotSchedule: string;
   snapshotExpiry: string;
-  /** Speed of the root disk, such as "50MB" (per second) or "300iops". Incus 6.0 takes one of the two, not both. Undefined: no limit. */
+  /** Speed of the root disk, such as "50MB" (per second) or "300iops". Incus 6.0 takes one of the two; deploy/walls.sh adds operations to a limit in MB. Undefined: no limit. */
   diskRead: string | undefined;
   diskWrite: string | undefined;
 }
@@ -259,7 +265,7 @@ export function projectConfig(l: ProjectLimits, network: string): Record<string,
     'restricted.devices.unix-hotplug': 'block',
     'restricted.networks.access': network,
     'restricted.cluster.target': 'block',
-    'restricted.backups': 'allow', // exports are Incus backups
+    'restricted.backups': 'block',
     'restricted.snapshots': 'allow',
   };
 }

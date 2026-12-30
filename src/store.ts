@@ -9,6 +9,8 @@ export interface RentalRow {
   reason: string;
   address: string | null;
   deleting_at: Date | null;
+  /** Last sign of use. null: none seen yet. */
+  active_at: Date | null;
   created_at: Date;
   updated_at: Date;
 }
@@ -52,7 +54,7 @@ export interface Activity {
   rxPackets: number;
 }
 
-const RENTAL_COLUMNS = 'rental_id, owner_sub, state, reason, host(address) AS address, deleting_at, created_at, updated_at';
+const RENTAL_COLUMNS = 'rental_id, owner_sub, state, reason, host(address) AS address, deleting_at, active_at, created_at, updated_at';
 const EXPORT_COLUMNS = 'id, rental_id, owner_sub, state, message, object_key, bytes, created_at';
 /** Advisory lock keys. Usage writes and reads share one, so a sample never appears behind a cursor the core already passed. */
 const USAGE_LOCK = 7101;
@@ -144,6 +146,11 @@ export class Store {
     await this.pool.query(`UPDATE rentals SET deleting_at = coalesce(deleting_at, now()), updated_at = now() WHERE rental_id = $1 AND state <> 'deleted'`, [rentalId]);
   }
 
+  /** Used just now. */
+  async touch(rentalIds: string[]): Promise<void> {
+    if (rentalIds.length) await this.pool.query('UPDATE rentals SET active_at = now() WHERE rental_id = ANY($1)', [rentalIds]);
+  }
+
   // --- exports
 
   /** The running export of a rental if there is one (repeating the call is safe), else a new one. */
@@ -174,6 +181,11 @@ export class Store {
 
   async oldExports(days: number): Promise<Export[]> {
     return (await this.pool.query<Export>(`SELECT ${EXPORT_COLUMNS} FROM exports WHERE state <> 'running' AND updated_at < now() - make_interval(days => $1)`, [days])).rows;
+  }
+
+  /** The next expiry pass removes every copy of this rental, whatever its age. */
+  async dropExports(rentalId: string): Promise<void> {
+    await this.pool.query(`UPDATE exports SET state = 'failed', message = 'The copy was deleted.', updated_at = '-infinity' WHERE rental_id = $1`, [rentalId]);
   }
 
   async removeExport(id: string): Promise<void> {
@@ -248,7 +260,7 @@ export class Store {
   async activity(hours: number): Promise<Activity[]> {
     const { rows } = await this.pool.query<Record<string, string>>(
       `SELECT rental_id, sum(seconds_running) AS seconds, sum(cpu_seconds) AS cpu, sum(egress_bytes) AS egress, sum(tx_packets) AS txp, sum(rx_packets) AS rxp
-       FROM usage_samples WHERE period_end > now() - make_interval(hours => $1) GROUP BY rental_id`, [hours]);
+       FROM usage_samples WHERE period_end > now() - $1::float8 * interval '1 hour' GROUP BY rental_id`, [hours]);
     return rows.map((r) => ({ rental_id: r.rental_id!, seconds: Number(r.seconds), cpu: Number(r.cpu), egressBytes: Number(r.egress), txPackets: Number(r.txp), rxPackets: Number(r.rxp) }));
   }
 

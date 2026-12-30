@@ -8,6 +8,7 @@ import { KEY, instanceName, type Plan } from './incus/policy.js';
 import { Loops } from './loops.js';
 import { AmqpPublisher, relayOnce } from './outbox.js';
 import { Rentals } from './rentals.js';
+import { Sleep } from './sleep.js';
 import { Leader, Store } from './store.js';
 import { reading, suspicions } from './usage.js';
 
@@ -73,6 +74,8 @@ const publisher = cfg.amqpUrl ? new AmqpPublisher(cfg.amqpUrl, cfg.amqpDeclare) 
 loops.start('reconcile', cfg.reconcileSeconds, () => rentals.reconcileOnce());
 loops.start('metering', cfg.usage.intervalSeconds, meter);
 loops.start('capacity', 300, capacity);
+const sleep = new Sleep(incus, store, rentals, cfg, app.log);
+if (cfg.idleMinutes) loops.start('sleep', 60, () => sleep.pass());
 loops.start('housekeeping', 3600, async () => {
   await store.purge({ outboxDays: cfg.outboxRetentionDays, usageDays: cfg.usage.retentionDays });
   await exports?.expire();

@@ -17,7 +17,6 @@ interface FakeInstance {
   last_used_at: string;
   pid: number;
   usage: { cpu: number; memory: number; tx: number; txp: number; rxp: number };
-  backups: Map<string, Buffer>;
   snapshots: { name: string; created_at: string }[];
 }
 
@@ -28,7 +27,7 @@ interface FakeInstance {
 export class FakeIncus {
   readonly projects = new Map<string, { name: string; description: string; config: Record<string, string> }>();
   readonly instances = new Map<string, FakeInstance>(); // key project/name
-  readonly ops = new Map<string, { status: string; err: string; done: Promise<void> }>();
+  readonly ops = new Map<string, { status: string; err: string; metadata: unknown; done: Promise<void> }>();
   readonly files = new Map<string, string>(); // key instance:path
   readonly calls: string[] = [];
   /** Aliases of the images on the host. */
@@ -37,12 +36,20 @@ export class FakeIncus {
   failStart = new Set<string>();
   /** The next so many state changes answer that the machine is busy. */
   busy = 0;
-  failBackup = false;
   failFiles = false;
+  /** Exit code of the copy script, and what it leaves behind. */
+  copyCode = 0;
+  copy = randomBytes(3_000_000);
+  /** Programs that were run, as "instance: command", and what the jump host's list of connections says. */
+  readonly execs: string[] = [];
+  connections = '';
+  /** Machines whose first process is dead: their state cannot be read; a forced stop frees them, after `stuck` attempts. */
+  dead = new Set<string>();
+  stuck = 0;
   hostMemory = 64 * 1024 ** 3;
   pool = { used: 0, total: 1000 * 1024 ** 3 };
   /** The archive breaks off half way. */
-  cutBackup = false;
+  cutCopy = false;
   /** Milliseconds a create takes. Containers created meanwhile get the same uid range, as in Incus 6.0. */
   createDelay = 0;
   sameIdmap = false;
@@ -50,7 +57,7 @@ export class FakeIncus {
   stopDelay = 0;
   /** When true, create operations stay unfinished until release() is called. */
   holdCreates = false;
-  holdBackups = false;
+  holdCopies = false;
   private held: (() => void)[] = [];
   private server!: Server;
   private dir!: string;
@@ -84,6 +91,11 @@ export class FakeIncus {
     if (req.url!.includes('/files?')) {
       const u = new URL(req.url!, 'http://incus');
       if (this.failFiles) return void res.writeHead(500, { 'content-type': 'application/json' }).end(JSON.stringify({ type: 'error', error: 'agent is not running', error_code: 500 }));
+      if (req.method === 'GET') {
+        res.writeHead(200, { 'content-type': 'application/octet-stream', 'x-incus-type': 'file', 'content-length': this.copy.length });
+        if (this.cutCopy) return void res.write(this.copy.subarray(0, 1000), () => res.destroy());
+        return void res.end(this.copy);
+      }
       this.files.set(`${u.pathname.split('/')[3]}:${u.searchParams.get('path')}`, body);
       res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ type: 'sync', status_code: 200, metadata: {} }));
       return;
@@ -98,14 +110,15 @@ export class FakeIncus {
       res.writeHead(code, { 'content-type': 'application/json' });
       res.end(JSON.stringify(doc));
     };
-    const async = (run: () => string | void, hold = false, delay = 0) => {
+    const async = (run: () => string | void, hold = false, delay = 0, metadata?: unknown) => {
       const id = randomUUID();
       let resolve!: () => void;
-      const op = { status: 'Running', err: '', done: new Promise<void>((r) => { resolve = r; }) };
+      const op = { status: 'Running', err: '', metadata: undefined as unknown, done: new Promise<void>((r) => { resolve = r; }) };
       const finish = () => {
         const err = run();
         op.status = err ? 'Failure' : 'Success';
         op.err = err ?? '';
+        op.metadata = metadata;
         resolve();
       };
       this.ops.set(id, op);
@@ -136,7 +149,7 @@ export class FakeIncus {
         const late = new Promise<true>((r) => { setTimeout(() => r(true), 1000 * Number(url.searchParams.get('timeout'))).unref(); });
         if (await Promise.race([op.done, late])) return error(500, 'context deadline exceeded'); // as Incus 6.0 does
       }
-      return sync({ id: p[2], status: op.status, err: op.err });
+      return sync({ id: p[2], status: op.status, err: op.err, metadata: op.metadata });
     }
 
     if (p[1] === 'projects') {
@@ -174,7 +187,7 @@ export class FakeIncus {
           name, project, type: json.type as string, status: 'Stopped', created_at: new Date().toISOString(),
           config: { ...(json.config as Record<string, string>) }, devices: json.devices as FakeInstance['devices'],
           profiles: json.profiles as string[], source, last_used_at: '1970-01-01T00:00:00Z', pid: 0,
-          usage: { cpu: 0, memory: 0, tx: 0, txp: 0, rxp: 0 }, backups: new Map(), snapshots: [],
+          usage: { cpu: 0, memory: 0, tx: 0, txp: 0, rxp: 0 }, snapshots: [],
         };
         this.instances.set(key(name), inst);
         const used = [...this.instances.values()].map((i) => Number(i.config['volatile.idmap.base'] ?? 1_000_000));
@@ -187,6 +200,13 @@ export class FakeIncus {
           }
           inst.config['volatile.idmap.base'] = base;
         }, this.holdCreates, this.createDelay);
+      }
+      if (p[3] === 'logs') return req.method === 'GET' ? void res.writeHead(200).end(this.connections) : sync();
+      if (p[3] === 'exec') {
+        const command = json.command as string[];
+        const copying = command[0] === 'bash';
+        this.execs.push(`${p[2]}: ${copying ? 'copy' : command.join(' ')}`);
+        return async(() => undefined, copying && this.holdCopies, 0, { return: copying ? this.copyCode : 0, ...(json['record-output'] ? { output: { 1: `/1.0/instances/${p[2]}/logs/exec-output/x.stdout` } } : {}) });
       }
       const inst = this.instances.get(key(p[2]!));
       if (!inst) return error(404, 'Instance not found');
@@ -207,22 +227,18 @@ export class FakeIncus {
           return async(() => { this.instances.delete(key(inst.name)); });
         }
       }
-      if (p[3] === 'backups') {
-        if (req.method === 'POST') return async(() => this.failBackup ? 'no space left' : void inst.backups.set(json.name as string, randomBytes(3_000_000)), this.holdBackups);
-        const data = inst.backups.get(p[4]!);
-        if (!data) return error(404, 'Backup not found');
-        if (req.method === 'DELETE') return async(() => { inst.backups.delete(p[4]!); });
-        res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-length': data.length });
-        if (this.cutBackup) return void res.write(data.subarray(0, 1000), () => res.destroy());
-        return void res.end(data);
-      }
       if (p[3] === 'snapshots' && req.method === 'DELETE') return async(() => { inst.snapshots = inst.snapshots.filter((s) => s.name !== p[4]); });
       if (p[3] === 'state') {
         if (req.method === 'GET') {
+          if (this.dead.has(inst.name)) return error(500, "Invalid PID '\ufffd'");
           return sync(state(inst));
         }
         if (req.method === 'PUT') {
           return async(() => {
+            if (this.dead.has(inst.name)) {
+              if (this.stuck-- > 0) return 'operation timed out';
+              this.dead.delete(inst.name);
+            }
             if (this.busy-- > 0) return 'Instance is busy running a "update" operation';
             if (json.action === 'start') {
               if (this.failStart.has(inst.name)) return 'Failed to start: no space left';
@@ -240,7 +256,7 @@ export class FakeIncus {
 }
 
 function view(i: FakeInstance) {
-  const { usage: _u, source: _s, backups: _b, pid: _p, ...rest } = i;
+  const { usage: _u, source: _s, pid: _p, ...rest } = i;
   return rest;
 }
 

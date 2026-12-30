@@ -22,6 +22,8 @@ export interface Lab {
   rentals: Rentals;
   store: Store;
   rent: (o?: { key?: string; plan?: object; owner?: string; ready?: boolean }) => Promise<Machine>;
+  /** Restarts it and waits until it is up: the answer may be "pending" while it still stops. */
+  restart: (m: Machine) => Promise<void>;
   close: () => Promise<void>;
 }
 
@@ -50,6 +52,15 @@ export async function startLab(): Promise<Lab> {
         await sh(m, 'cloud-init status --wait >/dev/null || true', 600_000);
       }
       return m;
+    },
+    async restart(m) {
+      await rentals.restart(m.id);
+      while (rentals.background.size) await Promise.all([...rentals.background]);
+      for (let i = 0; i < 120; i++) {
+        if ((await rentals.get(m.id)).state === 'running' && (await sh(m, 'test -S /run/dbus/system_bus_socket || test -d /run/sshd')).code === 0) return;
+        await new Promise((r) => setTimeout(r, 1000));
+      }
+      throw new Error(`machine ${m.id} is not up after a restart`);
     },
     async close() {
       await Promise.allSettled(machines.map((m) => rentals.delete(m.id)));

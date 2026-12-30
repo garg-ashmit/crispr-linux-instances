@@ -58,13 +58,25 @@ ExecStart=/usr/local/bin/early
 WantedBy=sysinit.target
 U
 sudo systemctl daemon-reload; sudo systemctl enable -q early`);
+    // The next start only when this one has written its line: a stop in between would take the line away, and prove nothing.
+    const boots = async (n: number) => {
+      for (let i = 0; i < 150; i++) {
+        while (lab.rentals.background.size) await Promise.all([...lab.rentals.background]);
+        if (((await sh(a, 'cat /var/log/early')).out.match(/boot [1-9]\d* tries/g) ?? []).length >= n) return;
+        await wait(1000);
+      }
+      throw new Error(`start ${n} did not write its line`);
+    };
+    await sh(a, 'sync');
     await lab.rentals.restart(a.id);
-    await wait(16_000);
-    await sh(a, 'sudo reboot'); // from inside
-    await wait(20_000);
+    await boots(1);
+    await sh(a, 'sync; sudo reboot'); // from inside
+    await boots(2);
+    await sh(a, 'sync');
     await lab.rentals.suspend(a.id);
+    while (lab.rentals.background.size) await Promise.all([...lab.rentals.background]);
     await lab.rentals.resume(a.id);
-    await wait(16_000);
+    await boots(3);
     const out = (await sh(a, 'cat /var/log/early')).out;
     console.log(out);
     expect(out.match(/boot [1-9]\d* tries/g)).toHaveLength(3);

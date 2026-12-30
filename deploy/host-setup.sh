@@ -35,6 +35,9 @@ net.ipv4.neigh.default.gc_thresh2 = 4096
 net.ipv4.neigh.default.gc_thresh3 = 8192
 net.netfilter.nf_conntrack_max = 1048576
 vm.max_map_count = 1048576
+# File data that waits for the disk: little, so that a machine with a disk limit cannot fill its memory with it. Each gets a share of this.
+vm.dirty_bytes = 67108864
+vm.dirty_background_bytes = 16777216
 # A process in one machine must not learn about others through the kernel log.
 kernel.dmesg_restrict = 1
 CONF

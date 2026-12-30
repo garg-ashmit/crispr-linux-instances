@@ -145,14 +145,22 @@ export function buildApp(deps: Deps): { app: FastifyInstance; rentals: Rentals; 
     });
 
     api.get('/v1/images', async () => rentals.images());
+    // Locked until the college agrees; then a setting, not before.
+    api.get('/v1/capabilities', async () => ({ public_exposure: false, reason: 'Public pages of student machines are not approved yet.' }));
 
     type P = { Params: { id: string } };
     api.put<P>('/v1/rentals/:id', async (req, reply) => reply.status(202).send(await rentals.put(req.params.id, req.body)));
     api.get<P>('/v1/rentals/:id', async (req) => rentals.get(req.params.id));
     api.post<P>('/v1/rentals/:id/suspend', async (req) => rentals.suspend(req.params.id));
     api.post<P>('/v1/rentals/:id/resume', async (req) => rentals.resume(req.params.id));
+    // Wakes a sleeping machine. The same as resume.
+    api.post<P>('/v1/rentals/:id/start', async (req) => rentals.resume(req.params.id));
     api.post<P>('/v1/rentals/:id/restart', async (req) => rentals.restart(req.params.id));
-    api.delete<P>('/v1/rentals/:id', async (req) => rentals.delete(req.params.id));
+    // ?permanent=true: the student wants no copy, so older copies go too.
+    api.delete<P & { Querystring: { permanent?: string } }>('/v1/rentals/:id', async (req) => {
+      if (req.query.permanent === 'true') await exports?.forget(checkRentalId(req.params.id));
+      return rentals.delete(req.params.id);
+    });
 
     const exportView = (x: Export) => ({
       export_id: x.id, state: x.state, message: x.message, created_at: x.created_at,
