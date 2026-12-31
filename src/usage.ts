@@ -1,7 +1,8 @@
 import type { AbuseSettings } from './config.js';
-import type { Instance } from './incus/client.js';
-import { KEY, type Plan } from './incus/policy.js';
-import type { Activity, Reading } from './store.js';
+import type { Incus, Instance } from './incus/client.js';
+import { KEY, type Plan, instanceName } from './incus/policy.js';
+import { type RentalState, type Rentals, lostInit } from './rentals.js';
+import type { Activity, Reading, Store } from './store.js';
 
 /** One usage reading from an instance listed with its state. */
 export function reading(inst: Instance): Reading {
@@ -43,3 +44,82 @@ export function suspicions(all: Activity[], plans: Map<string, Plan>, a: AbuseSe
     return out;
   });
 }
+
+/** GET /v1/rentals/{id}/usage. Percent of the plan, 0 to 100; null while the machine does not run. */
+export interface LiveView {
+  rental_id: string;
+  state: RentalState;
+  cpu_percent: number | null;
+  memory_percent: number | null;
+  measured_at: string;
+  week: { starts_at: string; seconds_running: number };
+}
+
+const percent = (part: number): number => Math.max(0, Math.min(100, Math.round(part * 100)));
+
+/** What a machine does right now, for the bars on its page. */
+export class LiveUsage {
+  private readonly last = new Map<string, { at: number; boot: string; cpuNs: number }>();
+  private readonly answers = new Map<string, { at: number; view: Promise<LiveView> }>();
+
+  /** `pauseMs`: time between two readings when there is no recent one to compare with. */
+  constructor(private readonly incus: Incus, private readonly store: Store, private readonly rentals: Rentals, private readonly pauseMs = 1000) {}
+
+  /** Several open pages of the same machine share one measurement for a moment. */
+  get(rentalId: string): Promise<LiveView> {
+    const now = Date.now();
+    for (const [id, a] of this.answers) if (now - a.at > 5000) this.answers.delete(id);
+    for (const [id, l] of this.last) if (now - l.at > 120_000) this.last.delete(id);
+    const known = this.answers.get(rentalId);
+    if (known) return known.view;
+    const view = this.measure(rentalId);
+    this.answers.set(rentalId, { at: now, view });
+    view.catch(() => this.answers.delete(rentalId));
+    return view;
+  }
+
+  private async measure(rentalId: string): Promise<LiveView> {
+    const { state } = await this.rentals.get(rentalId);
+    const inst = state === 'deleted' ? null : await this.incus.findInstance(instanceName(rentalId));
+    const bars = inst?.status === 'Running' ? await this.bars(inst, rentalId) : undefined;
+    const week = await this.store.week(inst ? running([inst]) : [], rentalId);
+    return {
+      rental_id: rentalId, state, cpu_percent: bars?.cpu ?? null, memory_percent: bars?.memory ?? null, measured_at: week.until.toISOString(),
+      week: { starts_at: week.week_start.toISOString(), seconds_running: week.items[0]?.seconds_running ?? 0 },
+    };
+  }
+
+  private async bars(inst: Instance, rentalId: string): Promise<{ cpu: number; memory: number } | undefined> {
+    const plan = JSON.parse(inst.config[KEY.plan]!) as Plan;
+    const read = async () => {
+      const at = Date.now();
+      const now = reading(await this.incus.withState(inst)).running;
+      return now && { at, boot: now.boot, cpuNs: now.cpuNs, memory: now.memoryBytes };
+    };
+    try {
+      let now = await read();
+      let before = this.last.get(rentalId);
+      if (now && before?.boot !== now.boot) {
+        before = now;
+        await new Promise((r) => { setTimeout(r, this.pauseMs); });
+        now = await read();
+      }
+      if (!now || !before) return undefined;
+      this.last.set(rentalId, now);
+      const memory = inst.type === 'virtual-machine' ? now.memory : await this.incus.programMemory(inst.project, inst.name) ?? now.memory;
+      return { cpu: percent((now.cpuNs - before.cpuNs) / 1e6 / Math.max(1, now.at - before.at) / (plan.cpu_millicores / 1000)), memory: percent(memory / 1024 ** 2 / plan.memory_mib) };
+    } catch (e) {
+      // It has died; the reconcile loop starts it again.
+      if (lostInit(e)) return undefined;
+      throw e;
+    }
+  }
+
+  /** GET /v1/usage/week: every rental that ran this week, for the hours of a plan. */
+  async week() {
+    return this.store.week(running(await this.incus.listAllInstances()));
+  }
+}
+
+const running = (list: Instance[]) => list.filter((i) => i.config[KEY.rentalId] && i.status === 'Running')
+  .map((i) => ({ rentalId: i.config[KEY.rentalId]!, ownerSub: i.config[KEY.ownerSub]!, startedAt: new Date(i.last_used_at ?? i.created_at) }));

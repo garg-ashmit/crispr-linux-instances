@@ -233,7 +233,7 @@ describe.skipIf(!live)('isolation (live Incus)', { timeout: 60_000 }, () => {
     it('an export is a complete archive and leaves nothing on the host', async () => {
       await sh(b, 'echo mine > $HOME/in-the-copy');
       const got: Buffer[] = [];
-      const objects: ObjectStore = { put: async (_k, s) => { for await (const c of s) got.push(c as Buffer); }, delete: async () => undefined };
+      const objects: ObjectStore = { put: async (_k, s) => { for await (const c of s) got.push(c as Buffer); }, get: () => Promise.reject(new Error('unused')), delete: async () => undefined };
       const exports = new Exports(incus, lab.store, lab.rentals, objects, 'test', log);
       const x = await exports.start(b.id);
       await exports.step();

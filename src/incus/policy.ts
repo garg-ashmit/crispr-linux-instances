@@ -51,6 +51,8 @@ export const KEY = {
   reason: 'user.crisper.reason',
   /** When it went to sleep: that time does not count against plan.max_runtime_seconds. */
   sleptAt: 'user.crisper.slept_at',
+  /** Export whose files still have to go into this new machine. Empty: nothing to do. */
+  restore: 'user.crisper.restore',
   /** Last create or resume: plan.max_runtime_seconds counts from here. */
   startedAt: 'user.crisper.started_at',
   updatedAt: 'user.crisper.updated_at',

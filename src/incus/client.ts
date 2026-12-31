@@ -180,6 +180,20 @@ export class Incus {
     return this.getOrNull<InstanceState>(`/1.0/instances/${encodeURIComponent(name)}/state?${this.q(project)}`);
   }
 
+  /**
+   * Memory the programs of a container use. The state counts files in the cache too, and those fill any machine that once wrote a large
+   * file. undefined: Incus does not say.
+   */
+  async programMemory(project: string, name: string): Promise<number | undefined> {
+    const res = await this.send('GET', `/1.0/metrics?${this.q(project)}`);
+    const text = await res.body.text();
+    if (res.statusCode !== 200) throw new IncusError(`Incus metrics answered ${res.statusCode}`, res.statusCode);
+    const m: Record<string, number> = {};
+    for (const [, metric, labels, value] of text.matchAll(/^incus_memory_(MemTotal|MemAvailable|Shmem)_bytes\{(.*)\} (\S+)$/gm)) if (labels!.includes(`name="${name}"`)) m[metric!] = Number(value);
+    // Files in /dev/shm and /run count as cache, but nothing can free them.
+    return m.MemTotal === undefined || m.MemAvailable === undefined ? undefined : Math.max(0, m.MemTotal - m.MemAvailable + (m.Shmem ?? 0));
+  }
+
   /** Names of the images on this host. */
   async imageAliases(): Promise<string[]> {
     return (await this.call<{ name: string }[]>('GET', '/1.0/images/aliases?recursion=1')).metadata.map((a) => a.name);
@@ -227,6 +241,15 @@ export class Incus {
   async putFile(project: string, name: string, path: string, content: string): Promise<void> {
     await this.answer(await this.send('POST', `/1.0/instances/${encodeURIComponent(name)}/files?${this.q(project)}&path=${encodeURIComponent(path)}`, Buffer.from(content), {
       'content-type': 'application/octet-stream', 'x-incus-type': 'file', 'x-incus-write': 'overwrite', 'x-incus-uid': '0', 'x-incus-gid': '0', 'x-incus-mode': '0644',
+    }));
+  }
+
+  /** Writes a large root-only file inside a running machine. Fewer or more bytes than announced are an error. */
+  async putStream(project: string, name: string, path: string, body: Readable, bytes: number, signal: AbortSignal): Promise<void> {
+    // The answer comes when everything is written to the machine's slow disk.
+    await this.answer(await request(`${ORIGIN}/1.0/instances/${encodeURIComponent(name)}/files?${this.q(project)}&path=${encodeURIComponent(path)}`, {
+      method: 'POST', dispatcher: this.agent, body, signal, headersTimeout: 1_800_000, bodyTimeout: 120_000,
+      headers: { 'content-type': 'application/octet-stream', 'content-length': String(bytes), 'x-incus-type': 'file', 'x-incus-write': 'overwrite', 'x-incus-uid': '0', 'x-incus-gid': '0', 'x-incus-mode': '0600' },
     }));
   }
 

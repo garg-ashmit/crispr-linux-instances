@@ -1,3 +1,4 @@
+import os from 'node:os';
 import type { FastifyBaseLogger } from 'fastify';
 import type { Config } from './config.js';
 import type { Incus, Instance } from './incus/client.js';
@@ -9,6 +10,9 @@ const GIB = 1024 ** 3;
 const VM_OVERHEAD_MIB = 256;
 
 const full = (): PolicyError => new PolicyError('The server has no room for this machine at the moment. Try again later or choose a smaller plan.', 409, 'full');
+
+/** GET /v1/capacity. `used` and `total` are places for running machines; the state also knows memory, disk and load. */
+export interface Room { state: 'normal' | 'busy' | 'full'; used: number; total: number }
 
 export interface Need { memoryMib: number; storageGib: number }
 
@@ -77,6 +81,24 @@ export class Capacity {
     });
     this.last = run.catch(() => undefined);
     return run;
+  }
+
+  /**
+   * What the host has to do at the moment: processes that want to run per processor (average of 5 minutes) and the share of memory that is
+   * free. A container sees the numbers of the whole host here.
+   */
+  load = (): { perCpu: number; freeMemory: number } => ({ perCpu: os.loadavg()[1]! / os.cpus().length, freeMemory: os.freemem() / os.totalmem() });
+
+  /** full: not even the smallest plan fits. busy: it fits, but what runs already is slow. */
+  async room(): Promise<Room> {
+    const [limits, instances] = await Promise.all([this.limits(), this.incus.listAllInstances()]);
+    const { maxMachines, maxRented, smallest, busyLoad, busyMemory } = this.cfg.capacity;
+    const machines = instances.filter((i) => i.config[KEY.rentalId]);
+    const used = machines.filter((i) => i.config[KEY.desired] === 'running').length;
+    const r = reserved(instances);
+    const full = used >= maxMachines || machines.length >= maxRented || r.memoryMib + smallest.memoryMib > limits.memoryMib || r.storageGib + smallest.storageGib > limits.storageGib;
+    const now = this.load();
+    return { state: full ? 'full' : now.perCpu >= busyLoad || now.freeMemory < busyMemory ? 'busy' : 'normal', used, total: maxMachines };
   }
 
   /** Shares for the metrics; 1 = nothing left. */

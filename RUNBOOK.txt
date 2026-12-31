@@ -29,13 +29,25 @@ BACKGROUND LOOPS (one active copy, by a PostgreSQL session lock)
                       any traffic. The disk stays; POST start wakes it. When this cannot be measured, nobody is stopped.
   metering 5 min      usage samples; reports machines that look like mining or scanning (log + rental_abuse_suspects). It never suspends by itself.
   exports 5 s         one export at a time: home folder without caches, list of packages, changed settings -> exports bucket. At most 2 GB, kept 7 days.
-                      Written to the machine's own disk first. A stopped machine is started for it and stopped again.
+                      Written to the machine's own disk first. A stopped machine is started for it and stopped again. Works while the machine runs;
+                      one that is paused meanwhile is copied again from the start.
   outbox 1 s          rental.state_changed to RabbitMQ. We create nothing there and listen to nothing. When the broker or its exchange crisper.events is
                       missing: wait 5 s, then twice as long each time, up to a minute; the events stay in the database.
   bastion 10 s        key list of the jump host
   housekeeping 1 h    old outbox rows, usage samples (90 days), expired exports
   Alert on: loop_last_success_timestamp_seconds too old, loop_errors_total rising, outbox_oldest_age_seconds, rental_abuse_suspects > 0,
   host_share above 0.9 (kind memory, storage, pool), and "STUDENT NETWORK STAYS BLOCKED" in journalctl -u crisper-walls.
+
+FOR THE PAGES OF THE CORE
+  GET /v1/capacity              {state, used, total}. used/total: places for running machines (MAX_MACHINES). full: no place, or not even SMALLEST_PLAN fits into
+                                memory or disk. busy: 5-minute load per processor from BUSY_LOAD (1) on, or less than BUSY_MEMORY (0.1) of the memory free.
+  GET /v1/rentals/{id}/usage    {state, cpu_percent, memory_percent, measured_at, week}. Percent of the plan, null while it does not run. Files in the cache do not count
+                                as memory. Asked by many pages at once it measures once in 5 seconds.
+  GET /v1/usage/week            {week_start, until, items: [{rental_id, owner_sub, seconds_running}]}: running time since Monday 00:00 (Asia/Kolkata) up to this moment,
+                                deleted rentals too. The backend counts; notices and the pause at the end of the hours come from the core.
+  PUT with "restore_from": <export_id>   a NEW rental, filled from a copy of the same student that is "ready". "pending" until the files are in it. Files go home; installed
+                                programs do not come back: their list and the old settings lie in ~/last-machine. Errors: 404 unknown_export, 409 export_not_ready, 501 exports_off.
+                                Does not fit on the disk: "failed" with the reason, stopped; a larger plan and resume try again. The key of the bucket needs READ for this.
 
 SYSTEMS
   Offered = in the setting IMAGES and the image is on this machine. GET /v1/images shows them in the order of src/systems.ts.

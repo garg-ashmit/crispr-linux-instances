@@ -107,7 +107,7 @@ describe.skipIf(!live || !cfg.allowVms)('virtual machine (live Incus)', { timeou
 
   it('exports', async () => {
     let bytes = 0;
-    const objects: ObjectStore = { put: async (_k, s) => { for await (const x of s) bytes += (x as Buffer).length; }, delete: async () => undefined };
+    const objects: ObjectStore = { put: async (_k, s) => { for await (const x of s) bytes += (x as Buffer).length; }, get: () => Promise.reject(new Error('unused')), delete: async () => undefined };
     const exports = new Exports(incus, lab.store, lab.rentals, objects, 'test', log);
     const x = await exports.start(v.id);
     await exports.step();

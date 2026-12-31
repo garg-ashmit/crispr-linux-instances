@@ -21,15 +21,15 @@ export interface Machine { id: string; owner: string; view: RentalView }
 export interface Lab {
   rentals: Rentals;
   store: Store;
-  rent: (o?: { key?: string; plan?: object; owner?: string; ready?: boolean }) => Promise<Machine>;
+  rent: (o?: { key?: string; plan?: object; owner?: string; ready?: boolean; from?: string }) => Promise<Machine>;
   /** Restarts it and waits until it is up: the answer may be "pending" while it still stops. */
   restart: (m: Machine) => Promise<void>;
   close: () => Promise<void>;
 }
 
-export async function startLab(): Promise<Lab> {
+export async function startLab(over: Partial<typeof cfg> = {}): Promise<Lab> {
   const db = await freshStore();
-  const rentals = new Rentals(incus, db.store, cfg, log);
+  const rentals = new Rentals(incus, db.store, { ...cfg, ...over }, log);
   const machines: Machine[] = [];
   return {
     rentals, store: db.store,
@@ -38,7 +38,7 @@ export async function startLab(): Promise<Lab> {
       const owner = o.owner ?? newOwner();
       const m: Machine = { id, owner, view: undefined as never };
       machines.push(m);
-      await rentals.put(id, { owner_sub: owner, plan: o.plan ?? plan({ storage_gib: 2 }), spec: { image: IMAGE, ssh_public_key: o.key ?? sshKey() } });
+      await rentals.put(id, { owner_sub: owner, plan: o.plan ?? plan({ storage_gib: 2 }), spec: { image: IMAGE, ssh_public_key: o.key ?? sshKey() }, ...(o.from && { restore_from: o.from }) });
       m.view = await rentals.get(id);
       for (let i = 0; i < 600 && !m.view.endpoints.length; i++) {
         await new Promise((r) => setTimeout(r, 1000));

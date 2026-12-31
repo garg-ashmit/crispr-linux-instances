@@ -3,14 +3,14 @@ import { buildApp } from './app.js';
 import { Bastion } from './bastion.js';
 import { loadConfig } from './config.js';
 import { Exports, S3Store } from './exports.js';
-import { Incus } from './incus/client.js';
+import { Incus, type Instance } from './incus/client.js';
 import { KEY, instanceName, type Plan } from './incus/policy.js';
 import { Loops } from './loops.js';
 import { AmqpPublisher, relayOnce } from './outbox.js';
 import { Rentals } from './rentals.js';
 import { Sleep } from './sleep.js';
 import { Leader, Store } from './store.js';
-import { reading, suspicions } from './usage.js';
+import { LiveUsage, reading, suspicions } from './usage.js';
 
 const cfg = loadConfig();
 const logError = (what: string) => (err: Error): void =>
@@ -24,7 +24,7 @@ const { app, rentals, exports, metrics } = buildApp({
   tls: cfg.tls,
   services: (log) => {
     const rentals = new Rentals(incus, store, cfg, log);
-    return { rentals, exports: cfg.exports && new Exports(incus, store, rentals, new S3Store(cfg.exports), cfg.envName, log) };
+    return { rentals, live: new LiveUsage(incus, store, rentals), exports: cfg.exports && new Exports(incus, store, rentals, new S3Store(cfg.exports), cfg.envName, log) };
   },
   store,
   exportsBucket: cfg.exports?.bucket,
@@ -40,6 +40,7 @@ rentals.hooks = {
     if (inst) await store.addUsage([reading(await incus.withState(inst))]);
   },
   cancelExport: async (rentalId) => exports?.cancel(rentalId),
+  ...(exports && { restorable: (owner: string, id: string) => exports.restorable(owner, id), restore: (inst: Instance, id: string, signal: AbortSignal) => exports.restore(inst, id, signal) }),
 };
 
 const suspects = new Gauge({ name: 'rental_abuse_suspects', help: 'Rentals with a pattern like mining or scanning', labelNames: ['kind'], registers: [metrics] });

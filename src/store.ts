@@ -45,6 +45,12 @@ export interface UsageRow {
   egress_bytes: number;
 }
 
+export interface Week {
+  week_start: Date;
+  until: Date;
+  items: { rental_id: string; owner_sub: string; seconds_running: number }[];
+}
+
 export interface Activity {
   rental_id: string;
   seconds: number;
@@ -62,6 +68,11 @@ const LEADER_LOCK = 7102;
 const ADDRESS_LOCK = 7103;
 /** A restart shorter than this counts as running time: otherwise rebooting just before each sample would be free. */
 const REBOOT_MS = 600_000;
+/** Free and paid hours are given per calendar week of the college. */
+const WEEK_ZONE = 'Asia/Kolkata';
+
+/** Since when a running machine has not been counted. `counted`: it ran at the last sample. */
+const uncountedSince = (last: number, started: number, counted: boolean): number => (counted && started - last < REBOOT_MS ? last : Math.max(last, started));
 
 /** The "linux_instances" database: rental states and addresses, events, usage and exports. */
 export class Store {
@@ -166,6 +177,11 @@ export class Store {
     return (await this.pool.query<Export>(`SELECT ${EXPORT_COLUMNS} FROM exports WHERE rental_id = $1 AND id = $2`, [rentalId, id])).rows[0];
   }
 
+  /** For a restore: the rental it came from may be gone. */
+  async exportById(id: string): Promise<Export | undefined> {
+    return (await this.pool.query<Export>(`SELECT ${EXPORT_COLUMNS} FROM exports WHERE id = $1`, [id])).rows[0];
+  }
+
   async nextExport(): Promise<Export | undefined> {
     return (await this.pool.query<Export>(`SELECT ${EXPORT_COLUMNS} FROM exports WHERE state = 'running' ORDER BY created_at LIMIT 1`)).rows[0];
   }
@@ -212,8 +228,7 @@ export class Store {
           const prev = (await c.query<{ boot: string; cpu_ns: string; tx_bytes: string; tx_packets: string; rx_packets: string }>(
             'SELECT boot, cpu_ns, tx_bytes, tx_packets, rx_packets FROM usage_counters WHERE rental_id = $1', [r.rentalId])).rows[0];
           const started = now.startedAt.getTime();
-          const continuous = prev && (prev.boot === now.boot || started - last < REBOOT_MS);
-          seconds = Math.max(0, end.getTime() - (continuous ? last : Math.max(last, started))) / 1000;
+          seconds = Math.max(0, end.getTime() - (prev?.boot === now.boot ? last : uncountedSince(last, started, !!prev))) / 1000;
           // Another boot, or a counter that went down: everything it shows is new.
           const delta = (value: number, before: string | undefined): number => {
             const b = prev?.boot === now.boot ? Number(before ?? 0) : 0;
@@ -254,6 +269,30 @@ export class Store {
       }));
       return { until, items };
     });
+  }
+
+  /**
+   * Running seconds of the calendar week (from Monday 00:00), deleted rentals too. `running`: what runs now, so the time since the last
+   * sample counts as well. A sample across midnight is split: its running time ends where the sample ends.
+   */
+  async week(running: { rentalId: string; ownerSub: string; startedAt: Date }[], rentalId?: string): Promise<Week> {
+    const { start, now } = (await this.pool.query<{ start: Date; now: Date }>(`SELECT date_trunc('week', now() AT TIME ZONE $1) AT TIME ZONE $1 AS start, now() AS now`, [WEEK_ZONE])).rows[0]!;
+    const [samples, last] = await Promise.all([
+      this.pool.query<{ rental_id: string; owner_sub: string; seconds: string }>(
+        `SELECT rental_id, owner_sub, sum(least(seconds_running, extract(epoch FROM period_end - $1::timestamptz))) AS seconds
+         FROM usage_samples WHERE period_end > $1 AND period_end <= $2 AND ($3::uuid IS NULL OR rental_id = $3) GROUP BY rental_id, owner_sub`, [start, now, rentalId ?? null]),
+      this.pool.query<{ rental_id: string; t: Date; counted: boolean }>(
+        `SELECT s.rental_id, max(s.period_end) AS t, EXISTS (SELECT FROM usage_counters c WHERE c.rental_id = s.rental_id) AS counted
+         FROM usage_samples s WHERE s.rental_id = ANY($1) AND s.period_end <= $2 GROUP BY s.rental_id`, [running.map((r) => r.rentalId), now]),
+    ]);
+    const items = new Map(samples.rows.map((r) => [r.rental_id, { rental_id: r.rental_id, owner_sub: r.owner_sub, seconds_running: Number(r.seconds) }]));
+    for (const r of running) {
+      const l = last.rows.find((x) => x.rental_id === r.rentalId);
+      const item = items.get(r.rentalId) ?? { rental_id: r.rentalId, owner_sub: r.ownerSub, seconds_running: 0 };
+      item.seconds_running += Math.max(0, now.getTime() - Math.max(start.getTime(), uncountedSince(l?.t.getTime() ?? 0, r.startedAt.getTime(), !!l?.counted))) / 1000;
+      items.set(r.rentalId, item);
+    }
+    return { week_start: start, until: now, items: [...items.values()].map((i) => ({ ...i, seconds_running: Math.round(i.seconds_running) })).sort((a, b) => a.rental_id.localeCompare(b.rental_id)) };
   }
 
   /** What each rental did in the last hours, for abuse detection. */

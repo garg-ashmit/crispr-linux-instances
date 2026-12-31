@@ -3,7 +3,7 @@ import type { FastifyInstance } from 'fastify';
 import { readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import type { Readable } from 'node:stream';
+import { Readable } from 'node:stream';
 import { Ajv2020 } from 'ajv/dist/2020.js';
 import addFormats from 'ajv-formats';
 import { buildApp } from '../src/app.js';
@@ -15,16 +15,22 @@ import { KEY, instanceName, projectName } from '../src/incus/policy.js';
 import { Rentals } from '../src/rentals.js';
 import type { Store } from '../src/store.js';
 import { Sleep } from '../src/sleep.js';
-import { reading } from '../src/usage.js';
+import { LiveUsage, reading } from '../src/usage.js';
 import { FakeIncus } from './fake-incus.js';
 import { ISSUER, freshStore, issuerKeys, newOwner, newRental, plan, sshKey } from './helpers.js';
 
 class MemoryObjects implements ObjectStore {
   readonly all = new Map<string, number>();
+  /** So many bytes are missing when it is read. */
+  short = 0;
   async put(key: string, body: Readable): Promise<void> {
     let n = 0;
     for await (const c of body) n += (c as Buffer).length;
     this.all.set(key, n);
+  }
+  async get(key: string): Promise<Readable> {
+    if (!this.all.has(key)) throw new Error('NoSuchKey');
+    return Readable.from([Buffer.alloc(this.all.get(key)! - this.short)]);
   }
   async delete(key: string): Promise<void> { this.all.delete(key); }
 }
@@ -59,7 +65,7 @@ beforeEach(async () => {
     logLevel: 'silent', store, exportsBucket: 'exports', issuer: ISSUER, jwks: cfg.jwks, allowedClients: cfg.allowedClients,
     services: (log) => {
       const r = new Rentals(incus, store, cfg, log);
-      return { rentals: r, exports: new Exports(incus, store, r, objects, 'test', log) };
+      return { rentals: r, live: new LiveUsage(incus, store, r, 200), exports: new Exports(incus, store, r, objects, 'test', log) };
     },
     checks: { incus: () => incus.call('GET', '/1.0'), database: () => store.ping() },
   });
@@ -71,6 +77,8 @@ beforeEach(async () => {
       if (inst) await store.addUsage([reading(await incus.withState(inst))]);
     },
     cancelExport: (id) => exports.cancel(id),
+    restorable: (owner, id) => exports.restorable(owner, id),
+    restore: (inst, id, signal) => exports.restore(inst, id, signal),
   };
 });
 afterEach(async () => {
@@ -132,7 +140,7 @@ describe('when the sign-in service cannot be reached', () => {
     await new Promise((r) => idp.once('listening', r));
     const built = buildApp({
       logLevel: 'silent', store, issuer: ISSUER, jwksUrl: `http://127.0.0.1:${(idp.address() as AddressInfo).port}/jwks`, allowedClients: ['rental-service'],
-      services: () => ({ rentals, exports: undefined }), checks: {},
+      services: () => ({ rentals, exports: undefined, live: new LiveUsage(incus, store, rentals) }), checks: {},
     });
     const ask = async (headers: object) => (await built.app.inject({ url: `/v1/rentals/${newRental()}`, headers: { ...headers } })).statusCode;
     expect(await ask(auth)).toBe(503);
@@ -441,7 +449,7 @@ describe('usage', () => {
     // An hour passes.
     const back = (hours: number) => store.pool.query('UPDATE usage_samples SET period_end = period_end - make_interval(hours => $1)', [hours]);
     await back(1);
-    machine(id).usage = { cpu: 1800e9, memory: 1000, tx: 5000, txp: 50, rxp: 40 };
+    machine(id).usage = { cpu: 1800e9, memory: 1000, cache: 0, tx: 5000, txp: 50, rxp: 40 };
     await sample();
     const one = await usage(start.until);
     expect(one.items).toMatchObject([{ rental_id: id, owner_sub: owner, cpu_seconds: 1800, egress_bytes: 5000, storage_bytes: 10 * 1024 ** 3 }]);
@@ -513,6 +521,24 @@ describe('exports', () => {
     expect((await get(id, `/exports/${y.export_id}`)).json().state).toBe('ready');
   });
 
+  it('a machine that is paused while it is copied is copied again from the start', async () => {
+    const { id } = await rent();
+    fake.holdCopies = true;
+    fake.copyCode = 5;
+    const x = (await post(id, 'export')).json();
+    const step = exports.step();
+    await expect.poll(() => fake.execs.length).toBe(1);
+    await post(id, 'suspend');
+    fake.holdCopies = false;
+    const { release } = fake;
+    release.call(fake);
+    await expect.poll(() => fake.execs.filter((e) => e.endsWith('copy')).length).toBe(2);
+    await step;
+    // Twice the same answer: now it is true.
+    expect((await get(id, `/exports/${x.export_id}`)).json()).toMatchObject({ state: 'failed', message: expect.stringContaining('too full') });
+    expect(machine(id).status).toBe('Stopped');
+  });
+
   it('a delete cancels a running export', async () => {
     const { id } = await rent();
     fake.holdCopies = true;
@@ -560,13 +586,211 @@ describe('exports', () => {
   });
 });
 
+describe('a new machine from the copy of an old one', () => {
+  const copied = async () => {
+    const old = await rent();
+    const x = (await post(old.id, 'export')).json().export_id as string;
+    await exports.step();
+    await del(old.id);
+    fake.execs.length = 0;
+    return { owner: old.owner, x };
+  };
+  const refill = async (owner: string, x: unknown, id = newRental()) => { const r = await put(id, body(owner, { restore_from: x })); await settle(); return { id, r }; };
+
+  it('is pending until the files are in it, then runs', async () => {
+    const { owner, x } = await copied();
+    fake.holdRestores = true;
+    const id = newRental();
+    expect((await put(id, body(owner, { restore_from: x }))).statusCode).toBe(202);
+    await expect.poll(() => fake.execs.at(-1)).toBe(`${instanceName(id)}: restore`);
+    expect((await get(id)).json()).toMatchObject({ state: 'pending', endpoints: [], message: expect.stringContaining('Your files are being put') });
+    expect(fake.files.get(`${instanceName(id)}:/var/tmp/.crisper-restore.tar.zst`)).toHaveLength(3_000_000);
+    fake.holdRestores = false;
+    fake.release();
+    await settle();
+    expect((await get(id)).json().state).toBe('running');
+    expect(await states(id)).toEqual(['pending', 'running']);
+    // Sent again by the core, also when the copy is gone meanwhile: nothing happens twice.
+    await store.pool.query('DELETE FROM exports');
+    expect((await refill(owner, x, id)).r.statusCode).toBe(202);
+    expect(fake.execs.filter((e) => e.endsWith('restore'))).toHaveLength(1);
+  });
+
+  it('refuses a copy of somebody else, an unknown, a failed and an unfinished one, and makes no machine', async () => {
+    const { owner, x } = await copied();
+    const code = async (o: string, v: unknown) => (await refill(o, v)).r.json().code;
+    expect(await code(newOwner(), x)).toBe('unknown_export');
+    expect(await code(owner, newRental())).toBe('unknown_export');
+    expect((await refill(owner, '../x')).r.statusCode).toBe(400);
+    await store.pool.query(`UPDATE exports SET state = 'running'`);
+    expect(await code(owner, x)).toBe('export_not_ready');
+    expect(await code(newOwner(), x)).toBe('unknown_export');
+    await store.pool.query(`UPDATE exports SET state = 'failed'`);
+    expect(await code(owner, x)).toBe('unknown_export');
+    rentals.hooks = {};
+    expect((await refill(owner, x)).r.statusCode).toBe(501);
+    expect(fake.instances.size).toBe(0);
+  });
+
+  it('too small a disk: fails with a reason and stops; a larger plan and a resume bring the files', async () => {
+    const { owner, x } = await copied();
+    fake.restoreCode = 5;
+    const { id } = await refill(owner, x);
+    expect((await get(id)).json()).toMatchObject({ state: 'failed', message: expect.stringContaining('does not fit') });
+    expect(machine(id).status).toBe('Stopped');
+    fake.restoreCode = 0;
+    await post(id, 'resume');
+    expect((await get(id)).json().state).toBe('pending');
+    await rentals.reconcileOnce();
+    await settle();
+    expect((await get(id)).json().state).toBe('running');
+  });
+
+  it('a copy that breaks off is not unpacked; it is tried again, five times at most', async () => {
+    const { owner, x } = await copied();
+    objects.short = 5;
+    const { id } = await refill(owner, x);
+    expect(fake.execs.filter((e) => e.endsWith('restore'))).toEqual([]);
+    expect((await get(id)).json().state).toBe('pending');
+    for (let i = 0; i < 4; i++) { await rentals.reconcileOnce(); await settle(); }
+    expect((await get(id)).json()).toMatchObject({ state: 'failed', message: expect.stringContaining('The backup is still there') });
+  });
+
+  it('a delete or a suspend does not wait for it, and a suspend forgets nothing', async () => {
+    const { owner, x } = await copied();
+    fake.holdRestores = true;
+    const start = async () => { const id = newRental(); const n = fake.execs.length; await put(id, body(owner, { restore_from: x })); await expect.poll(() => fake.execs.slice(n).some((e) => e.endsWith('restore'))).toBe(true); return id; };
+    const a = await start();
+    expect((await del(a)).json().state).toBe('deleted');
+    const b = await start();
+    expect((await post(b, 'suspend')).json().state).toBe('suspended');
+    fake.holdRestores = false;
+    await post(b, 'resume');
+    await rentals.reconcileOnce();
+    await settle();
+    expect((await get(b)).json().state).toBe('running');
+  });
+
+  it('keeps an old copy while a machine is filled from it, but not one that must go', async () => {
+    const { owner, x } = await copied();
+    fake.holdRestores = true;
+    const id = newRental();
+    await put(id, body(owner, { restore_from: x }));
+    await expect.poll(() => fake.execs.some((e) => e.endsWith('restore'))).toBe(true);
+    await store.pool.query(`UPDATE exports SET updated_at = now() - interval '8 days'`);
+    await exports.expire();
+    expect(objects.all.size).toBe(1);
+    await store.pool.query(`UPDATE exports SET state = 'failed'`);
+    await exports.expire();
+    expect(objects.all.size).toBe(0);
+  });
+});
+
+describe('capacity, bars and weekly hours', () => {
+  const capacity = async () => (await app.inject({ url: '/v1/capacity', headers: auth })).json();
+  const bars = async (id: string) => (await get(id, '/usage')).json();
+  const week = async () => (await app.inject({ url: '/v1/usage/week', headers: auth })).json();
+  const calm = () => { rentals.capacity.load = () => ({ perCpu: 0.2, freeMemory: 0.5 }); };
+  /** Monday 00:00 in India, computed another way than the service does. */
+  const monday = () => { const t = new Date(Date.now() + 5.5 * 3_600_000); return Date.UTC(t.getUTCFullYear(), t.getUTCMonth(), t.getUTCDate() - (t.getUTCDay() + 6) % 7) - 5.5 * 3_600_000; };
+
+  it('normal, busy and full, with the places that run', async () => {
+    calm();
+    expect(await capacity()).toEqual({ state: 'normal', used: 0, total: 15 });
+    const { id } = await rent();
+    rentals.capacity.load = () => ({ perCpu: 1.2, freeMemory: 0.5 });
+    expect(await capacity()).toEqual({ state: 'busy', used: 1, total: 15 });
+    rentals.capacity.load = () => ({ perCpu: 0.2, freeMemory: 0.05 });
+    expect((await capacity()).state).toBe('busy');
+    cfg.capacity.maxMachines = 1;
+    expect(await capacity()).toEqual({ state: 'full', used: 1, total: 1 });
+    await post(id, 'suspend');
+    calm();
+    expect(await capacity()).toEqual({ state: 'normal', used: 0, total: 1 });
+    cfg.capacity.maxRented = 1;
+    expect((await capacity()).state).toBe('full');
+    cfg.capacity.maxRented = 30;
+    fake.pool.total = 18 * 1024 ** 3; // 80 percent less 10 GiB: not even 5 GiB left
+    expect((await capacity()).state).toBe('full');
+  });
+
+  it('reads the real load of this computer', () => {
+    const l = rentals.capacity.load();
+    expect(l.perCpu).toBeGreaterThanOrEqual(0);
+    expect(l.freeMemory).toBeGreaterThan(0);
+    expect(l.freeMemory).toBeLessThan(1);
+  });
+
+  it('processor and memory in percent of the plan, without files in the cache; paused: null', async () => {
+    const { id } = await rent();
+    const u = machine(id).usage;
+    Object.assign(u, { memory: 900 * 1024 ** 2, cache: 389 * 1024 ** 2 });
+    const busy = setInterval(() => { u.cpu += 0.02 * 1e9 * 0.25; }, 20); // a quarter of a processor, half of the plan
+    const v = await bars(id);
+    clearInterval(busy);
+    expect(v).toMatchObject({ rental_id: id, state: 'running', memory_percent: 50 });
+    expect(v.cpu_percent).toBeGreaterThan(20);
+    expect(v.cpu_percent).toBeLessThan(80);
+    u.cpu += 1e15;
+    expect(await bars(id)).toEqual(v); // the second page gets the same measurement
+    await post(id, 'suspend');
+    await new Promise((r) => setTimeout(r, 5100));
+    expect(await bars(id)).toMatchObject({ state: 'suspended', cpu_percent: null, memory_percent: null });
+    expect((await get(newRental(), '/usage')).json().code).toBe('unknown_rental');
+  }, 15_000);
+
+  it('a dead machine has no bars, and that is no error', async () => {
+    const { id } = await rent();
+    fake.dead.add(instanceName(id));
+    expect(await bars(id)).toMatchObject({ cpu_percent: null, memory_percent: null });
+    fake.dead.clear();
+  });
+
+  it('counts running seconds of this week up to now, splits a sample at Monday, and keeps deleted rentals', async () => {
+    const { id, owner } = await rent();
+    const start = monday();
+    const since = Date.now() - start;
+    const ago = Math.min(since, 600_000);
+    machine(id).last_used_at = new Date(Date.now() - ago).toISOString();
+    let w = await week();
+    expect(Date.parse(w.week_start)).toBe(start);
+    expect(w.items).toHaveLength(1);
+    expect(Math.abs(w.items[0].seconds_running - ago / 1000)).toBeLessThan(5);
+    // A sample of one hour that ended ten minutes after midnight, and one of last week.
+    const add = (end: number, seconds: number) => store.pool.query(
+      `INSERT INTO usage_samples (rental_id, owner_sub, period_end, seconds_running, cpu_seconds, memory_byte_seconds, storage_bytes, egress_bytes, tx_packets, rx_packets) VALUES ($1, $2, $3, $4, 0, 0, 0, 0, 0, 0)`, [id, owner, new Date(end), seconds]);
+    await del(id);
+    await store.pool.query('TRUNCATE usage_samples, usage_counters');
+    await add(start - 1000, 5000);
+    if (since > 600_000) await add(start + 600_000, 3600);
+    w = await week();
+    expect(w.items).toEqual(since > 600_000 ? [{ rental_id: id, owner_sub: owner, seconds_running: 600 }] : []);
+    expect((await bars(id)).week).toEqual({ starts_at: new Date(start).toISOString(), seconds_running: since > 600_000 ? 600 : 0 });
+  });
+
+  it('a stop and a start do not lose or double seconds', async () => {
+    const { id } = await rent();
+    const now = Date.now();
+    if (now - monday() < 1_000_000) return; // the numbers below need a quarter of an hour of this week
+    machine(id).last_used_at = new Date(now - 900_000).toISOString();
+    await post(id, 'suspend');
+    expect(Math.abs((await week()).items[0].seconds_running - 900)).toBeLessThan(5);
+    await post(id, 'resume');
+    expect(Math.abs((await week()).items[0].seconds_running - 900)).toBeLessThan(5);
+  });
+
+  it('needs the token of the core', async () => {
+    for (const url of ['/v1/capacity', '/v1/usage/week', `/v1/rentals/${newRental()}/usage`]) expect((await app.inject({ url })).statusCode).toBe(401);
+  });
+});
+
 describe('sleep, time limit and dead machines', () => {
   const HOUR = 3_600_000;
   const sleeper = () => new Sleep(incus, store, rentals, cfg, app.log);
   /** Unused since `ms` ago, with one quiet reading. */
   const quiet = async (id: string, ms: number, cpu = 1e9) => {
     const past = new Date(Date.now() - ms).toISOString();
-    Object.assign(machine(id), { created_at: past, last_used_at: past, usage: { cpu, memory: 1, tx: 1000, txp: 20, rxp: 20 } });
+    Object.assign(machine(id), { created_at: past, last_used_at: past, usage: { cpu, memory: 1, cache: 0, tx: 1000, txp: 20, rxp: 20 } });
     machine(id).config[KEY.startedAt] = past;
     await store.pool.query('UPDATE rentals SET active_at = $2 WHERE rental_id = $1', [id, past]);
     await store.addUsage([reading({ ...(await incus.withState((await incus.findInstance(instanceName(id)))!)) })]);
@@ -877,7 +1101,7 @@ describe('virtual machines', () => {
 
   it('usage comes from the metrics of the host, not from the state', async () => {
     const { id } = await rent({ plan: vm() });
-    machine(id).usage = { cpu: 7_000_000_000, memory: 300_000_000, tx: 5, txp: 1, rxp: 1 };
+    machine(id).usage = { cpu: 7_000_000_000, memory: 300_000_000, cache: 0, tx: 5, txp: 1, rxp: 1 };
     const r = reading((await incus.listAllInstances(true)).find((i) => i.name === instanceName(id))!).running!;
     expect(r).toMatchObject({ cpuNs: 7_000_000_000, memoryBytes: 300_000_000, txBytes: 5 });
     expect(reading(await incus.withState((await incus.findInstance(instanceName(id)))!)).running).toMatchObject({ cpuNs: 7_000_000_000 });

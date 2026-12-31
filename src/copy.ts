@@ -43,3 +43,37 @@ if [ "\${code[2]}" != 0 ]; then rm -f "$out"; exit 5; fi
 # 1: a file changed while it was read. That is fine.
 if [ "\${code[0]}" -gt 1 ] || [ "\${code[1]}" != 0 ]; then rm -f "$out"; exit 6; fi
 `;
+
+/** Where a copy lies in the new machine before it is unpacked. */
+export const RESTORE_PATH = '/var/tmp/.crisper-restore.tar.zst';
+
+/** What a machine is told on the first start must be done: it makes the user and the home folder. */
+export const READY_SCRIPT = `
+command -v cloud-init >/dev/null && cloud-init status --wait >/dev/null 2>&1
+id student >/dev/null 2>&1 || exit 1
+rm -rf ${RESTORE_PATH}
+`;
+
+export const RESTORE_ERRORS: Record<number, string> = {
+  5: 'The backup does not fit on the disk of this plan. Choose a plan with more storage. The backup is still there.',
+};
+
+/**
+ * Fills a new machine from a copy. Runs as root INSIDE it, so a manipulated archive hurts only the machine of the one who made it. Files
+ * go home; the old settings and the list of packages are put beside them to look at, because the new machine may be another system.
+ * Can be repeated.
+ */
+export const RESTORE_SCRIPT = `
+set -u
+in=${RESTORE_PATH}
+info=/home/student/last-machine
+trap 'rm -rf "$in"' EXIT
+command -v zstd >/dev/null && command -v tar >/dev/null || exit 4
+unpack() { zstd -dcq "$in" | tar -x -p -f - "$@"; local code=("\${PIPESTATUS[@]}"); [ "\${code[0]}" = 0 ] && [ "\${code[1]}" = 0 ]; }
+fail() { [ "$(df -Pk /home | awk 'NR == 2 {print $4}')" -ge 20480 ] && exit 6; exit 5; }
+unpack -C /home student || fail
+rm -rf "$info" && mkdir -m 700 "$info" || fail
+unpack -C "$info" --strip-components=1 machine || fail
+chown -R student: "$info"
+sync
+`;

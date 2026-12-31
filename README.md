@@ -73,13 +73,16 @@ All need a bearer token (audience `urn:crisper:rental`, scope `rental:backend`) 
 | Call | What it does |
 |---|---|
 | `GET /v1/images` | The systems to choose from: `{"items": [{"id", "name", "note"}]}` |
-| `PUT /v1/rentals/{id}` | Create or change it, body `{"owner_sub", "plan", "spec": {"image", "ssh_public_key"}}` |
+| `PUT /v1/rentals/{id}` | Create or change it, body `{"owner_sub", "plan", "spec": {"image", "ssh_public_key"}}`. With `"restore_from": "<export>"` a new machine starts with the files of an older copy |
 | `GET /v1/rentals/{id}` | `{"state", "endpoints", "message", "reason", "idle_since", "sleeps_at"}`, state `pending`, `running`, `suspended`, `failed` or `deleted`. The endpoint holds the finished `ssh` command |
 | `POST /v1/rentals/{id}/suspend`, `/start` (or `/resume`), `/restart` | Stop and keep the disk, start again, restart |
 | `POST /v1/rentals/{id}/export`, `GET .../exports/{export}` | A copy of the home folder, the list of packages and changed settings, at most 2 GB, kept 7 days |
 | `DELETE /v1/rentals/{id}` | Delete the machine with its disk; with `?permanent=true` older copies too |
+| `GET /v1/rentals/{id}/usage` | Processor and memory in percent of the plan, and the running time of this week |
+| `GET /v1/capacity` | `{"state", "used", "total"}`, state `normal`, `busy` or `full` |
 | `GET /v1/capabilities` | Says that public pages are locked |
 | `GET /v1/usage?since=...` | What each rental used, for the bill |
+| `GET /v1/usage/week` | Running seconds of every rental since Monday |
 
 When a state changes, the event `rental.state_changed` goes to RabbitMQ ([format](test/schemas)). It waits in the database while the broker is away. The service needs no right to create anything on the broker.
 

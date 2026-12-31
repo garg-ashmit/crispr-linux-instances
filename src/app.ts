@@ -9,6 +9,7 @@ import type { Exports } from './exports.js';
 import { outboxStats } from './outbox.js';
 import type { Rentals } from './rentals.js';
 import type { Export, Store } from './store.js';
+import type { LiveUsage } from './usage.js';
 
 const SERVICE = 'linux-instances';
 export const AUDIENCE = 'urn:crisper:rental';
@@ -18,7 +19,7 @@ export interface Deps {
   logLevel: string;
   tls?: { certFile: string; keyFile: string };
   /** Built with the app's logger. */
-  services: (log: FastifyInstance['log']) => { rentals: Rentals; exports: Exports | undefined };
+  services: (log: FastifyInstance['log']) => { rentals: Rentals; exports: Exports | undefined; live: LiveUsage };
   store: Store;
   exportsBucket?: string;
   /** Checked by /readyz. */
@@ -69,7 +70,7 @@ export function buildApp(deps: Deps): { app: FastifyInstance; rentals: Rentals; 
     logController: new LogController({ requestIdLogLabel: 'request_id' }),
     bodyLimit: 64 * 1024,
   }) as FastifyInstance;
-  const { rentals, exports } = deps.services(app.log);
+  const { rentals, exports, live } = deps.services(app.log);
 
   const registry = new Registry();
   registry.setDefaultLabels({ service: SERVICE });
@@ -148,6 +149,9 @@ export function buildApp(deps: Deps): { app: FastifyInstance; rentals: Rentals; 
     // Locked until the college agrees; then a setting, not before.
     api.get('/v1/capabilities', async () => ({ public_exposure: false, reason: 'Public pages of student machines are not approved yet.' }));
 
+    // Is there room, and is the server slow? What a paid order is worth at the moment is for the core to decide.
+    api.get('/v1/capacity', async () => rentals.capacity.room());
+
     type P = { Params: { id: string } };
     api.put<P>('/v1/rentals/:id', async (req, reply) => reply.status(202).send(await rentals.put(req.params.id, req.body)));
     api.get<P>('/v1/rentals/:id', async (req) => rentals.get(req.params.id));
@@ -174,6 +178,9 @@ export function buildApp(deps: Deps): { app: FastifyInstance; rentals: Rentals; 
     api.get<{ Params: { id: string; export: string } }>('/v1/rentals/:id/exports/:export', async (req) =>
       exportView(await needExports().get(checkRentalId(req.params.id), checkId(req.params.export, 'export id'))));
 
+    api.get<P>('/v1/rentals/:id/usage', async (req) => live.get(req.params.id));
+    // Running seconds since Monday 00:00, up to this moment; deleted rentals too.
+    api.get('/v1/usage/week', async () => live.week());
     // One row per rental with everything after `since`. `until` is the next `since`: nothing is then missed or counted twice.
     api.get<{ Querystring: { since?: string } }>('/v1/usage', async (req) => {
       const since = new Date(req.query.since ?? '');

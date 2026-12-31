@@ -16,7 +16,7 @@ interface FakeInstance {
   source: { alias: string };
   last_used_at: string;
   pid: number;
-  usage: { cpu: number; memory: number; tx: number; txp: number; rxp: number };
+  usage: { cpu: number; memory: number; cache: number; tx: number; txp: number; rxp: number };
   snapshots: { name: string; created_at: string }[];
 }
 
@@ -37,8 +37,10 @@ export class FakeIncus {
   /** The next so many state changes answer that the machine is busy. */
   busy = 0;
   failFiles = false;
-  /** Exit code of the copy script, and what it leaves behind. */
+  /** Exit code of the copy script, of the one that unpacks a copy, and what the first leaves behind. */
   copyCode = 0;
+  restoreCode = 0;
+  holdRestores = false;
   copy = randomBytes(3_000_000);
   /** Programs that were run, as "instance: command", and what the jump host's list of connections says. */
   readonly execs: string[] = [];
@@ -87,7 +89,11 @@ export class FakeIncus {
 
   private async handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
     let body = '';
-    for await (const c of req) body += c;
+    try {
+      for await (const c of req) body += c;
+    } catch {
+      return; // the caller broke off
+    }
     if (req.url!.includes('/files?')) {
       const u = new URL(req.url!, 'http://incus');
       if (this.failFiles) return void res.writeHead(500, { 'content-type': 'application/json' }).end(JSON.stringify({ type: 'error', error: 'agent is not running', error_code: 500 }));
@@ -135,6 +141,7 @@ export class FakeIncus {
       const lines = [...this.instances.values()].filter((i) => i.status === 'Running').flatMap((i) => {
         const l = `name="${i.name}",project="${i.project}",type="${i.type}"`;
         return [`incus_cpu_seconds_total{cpu="0",mode="idle",${l}} 99`, `incus_cpu_seconds_total{cpu="0",mode="system",${l}} ${i.usage.cpu / 4e9}`, `incus_cpu_seconds_total{cpu="0",mode="user",${l}} ${i.usage.cpu * 3 / 4e9}`,
+          `incus_memory_MemAvailable_bytes{${l}} ${1073741824 - i.usage.memory + i.usage.cache}`, `incus_memory_Shmem_bytes{${l}} 1048576`,
           `incus_memory_MemTotal_bytes{${l}} 1.073741824e+09`, `incus_memory_MemFree_bytes{${l}} ${1073741824 - i.usage.memory}`];
       });
       return void res.writeHead(200, { 'content-type': 'text/plain' }).end(`${lines.join('\n')}\n`);
@@ -187,7 +194,7 @@ export class FakeIncus {
           name, project, type: json.type as string, status: 'Stopped', created_at: new Date().toISOString(),
           config: { ...(json.config as Record<string, string>) }, devices: json.devices as FakeInstance['devices'],
           profiles: json.profiles as string[], source, last_used_at: '1970-01-01T00:00:00Z', pid: 0,
-          usage: { cpu: 0, memory: 0, tx: 0, txp: 0, rxp: 0 }, snapshots: [],
+          usage: { cpu: 0, memory: 0, cache: 0, tx: 0, txp: 0, rxp: 0 }, snapshots: [],
         };
         this.instances.set(key(name), inst);
         const used = [...this.instances.values()].map((i) => Number(i.config['volatile.idmap.base'] ?? 1_000_000));
@@ -204,9 +211,9 @@ export class FakeIncus {
       if (p[3] === 'logs') return req.method === 'GET' ? void res.writeHead(200).end(this.connections) : sync();
       if (p[3] === 'exec') {
         const command = json.command as string[];
-        const copying = command[0] === 'bash';
-        this.execs.push(`${p[2]}: ${copying ? 'copy' : command.join(' ')}`);
-        return async(() => undefined, copying && this.holdCopies, 0, { return: copying ? this.copyCode : 0, ...(json['record-output'] ? { output: { 1: `/1.0/instances/${p[2]}/logs/exec-output/x.stdout` } } : {}) });
+        const what = command[0] !== 'bash' ? command.join(' ') : command[2]!.includes('last-machine') ? 'restore' : command[2]!.includes('cloud-init status') ? 'ready' : 'copy';
+        this.execs.push(`${p[2]}: ${what}`);
+        return async(() => undefined, (what === 'copy' && this.holdCopies) || (what === 'restore' && this.holdRestores), 0, { return: what === 'copy' ? this.copyCode : what === 'restore' ? this.restoreCode : 0, ...(json['record-output'] ? { output: { 1: `/1.0/instances/${p[2]}/logs/exec-output/x.stdout` } } : {}) });
       }
       const inst = this.instances.get(key(p[2]!));
       if (!inst) return error(404, 'Instance not found');
@@ -245,7 +252,7 @@ export class FakeIncus {
               inst.status = 'Running';
               inst.pid = this.pidSeq++;
               inst.last_used_at = new Date().toISOString();
-              inst.usage = { cpu: 0, memory: 0, tx: 0, txp: 0, rxp: 0 };
+              inst.usage = { cpu: 0, memory: 0, cache: 0, tx: 0, txp: 0, rxp: 0 };
             } else inst.status = 'Stopped';
           }, false, json.action === 'stop' ? this.stopDelay : 0);
         }

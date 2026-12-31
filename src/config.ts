@@ -43,8 +43,9 @@ export interface Config {
   planCeiling: PlanCeiling;
   /** Which instance types the core may ask for in plan.extra.instance_type. Keep VMs off: see RUNBOOK, VIRTUAL MACHINES. */
   allowVms: boolean;
-  /** Shares of the host's memory and of the pool that plans may promise in total, the pool use that costs old snapshots, and the number of machines: awake, and rented in total. */
-  capacity: { memoryShare: number; storageShare: number; poolAlarm: number; maxMachines: number; maxRented: number };
+  /** Shares of the host's memory and of the pool that plans may promise in total, the pool use that costs old snapshots, and the number of machines: awake, and rented in total.
+   * For GET /v1/capacity: less room than `smallest` is full; load per processor from busyLoad on, or a smaller share of free memory than busyMemory, is busy. */
+  capacity: { memoryShare: number; storageShare: number; poolAlarm: number; maxMachines: number; maxRented: number; smallest: { memoryMib: number; storageGib: number }; busyLoad: number; busyMemory: number };
   /** A machine nobody used for this long is stopped. 0: never. */
   idleMinutes: number;
   snapshotSchedule: string;
@@ -173,7 +174,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     projectLimits: json(env, 'PROJECT_LIMITS', { instances: 3, cpu: 4, memoryMib: 8192, diskGib: 60, processes: 3000 }),
     planCeiling: json(env, 'PLAN_CEILING', { cpuMillicores: 4000, memoryMib: 8192, storageGib: 50, maxProcesses: 2000, egressMbps: 100 }),
     allowVms: env.ALLOW_VMS === '1',
-    capacity: { memoryShare: num(env, 'HOST_MEMORY_SHARE', 0.8), storageShare: num(env, 'HOST_STORAGE_SHARE', 0.8), poolAlarm: num(env, 'POOL_ALARM', 0.85), maxMachines: num(env, 'MAX_MACHINES', 15), maxRented: num(env, 'MAX_RENTED', 2 * num(env, 'MAX_MACHINES', 15)) },
+    capacity: { memoryShare: num(env, 'HOST_MEMORY_SHARE', 0.8), storageShare: num(env, 'HOST_STORAGE_SHARE', 0.8), poolAlarm: num(env, 'POOL_ALARM', 0.85), maxMachines: num(env, 'MAX_MACHINES', 15), maxRented: num(env, 'MAX_RENTED', 2 * num(env, 'MAX_MACHINES', 15)),
+      smallest: json(env, 'SMALLEST_PLAN', { memoryMib: 512, storageGib: 5 }), busyLoad: num(env, 'BUSY_LOAD', 1), busyMemory: num(env, 'BUSY_MEMORY', 0.1) },
     idleMinutes: env.IDLE_MINUTES === '0' ? 0 : num(env, 'IDLE_MINUTES', 60),
     snapshotSchedule: env.SNAPSHOT_SCHEDULE ?? '@daily',
     snapshotExpiry: env.SNAPSHOT_EXPIRY ?? '5d',
