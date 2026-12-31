@@ -160,6 +160,7 @@ export function buildApp(deps: Deps): { app: FastifyInstance; rentals: Rentals; 
     // Wakes a sleeping machine. The same as resume.
     api.post<P>('/v1/rentals/:id/start', async (req) => rentals.resume(req.params.id));
     api.post<P>('/v1/rentals/:id/restart', async (req) => rentals.restart(req.params.id));
+    api.put<P>('/v1/rentals/:id/ssh-key', async (req) => rentals.setKey(req.params.id, req.body));
     // ?permanent=true: the student wants no copy, so older copies go too.
     api.delete<P & { Querystring: { permanent?: string } }>('/v1/rentals/:id', async (req) => {
       if (req.query.permanent === 'true') await exports?.forget(checkRentalId(req.params.id));

@@ -143,10 +143,13 @@ describe.skipIf(!live || !cfg.bastionInstance)(`${IMAGE} (live Incus)`, { timeou
     const hostKey = async () => (await sh(a, 'cat /etc/ssh/ssh_host_ed25519_key.pub')).out;
     const before = await hostKey();
     await wait(Math.max(0, 125_000 - (Date.now() - Date.parse(a.view.created_at!))));
-    await lab.rentals.put(a.id, { owner_sub: a.owner, plan: plan({ storage_gib: 5 }), spec: { image: IMAGE, ssh_public_key: await pub('new') } });
+    // One the student added: it must stay.
+    await sh(a, 'mkdir -p -m 700 .ssh; echo "# my own line" >> .ssh/authorized_keys; chmod 600 .ssh/authorized_keys');
+    await lab.rentals.setKey(a.id, { ssh_public_key: await pub('new') });
     await new Bastion(incus, cfg.bastionInstance!).sync();
     expect((await login('true')).code).not.toBe(0);
     expect((await login('hostname; sudo id -u', 'new')).out).toBe(`${instanceName(a.id)}\n0\n`);
+    expect((await sh(a, 'tail -n 1 .ssh/authorized_keys')).out).toBe('# my own line\n');
     // The answer comes after 10 seconds at the latest; a slow machine is "pending" until then.
     expect(['running', 'pending']).toContain((await lab.rentals.restart(a.id)).state);
     await until('running after the restart', async () => (await lab.rentals.get(a.id)).state === 'running');

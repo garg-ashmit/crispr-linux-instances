@@ -50,7 +50,7 @@ dev/test-machine.sh destroy
 - **Nothing is half done.** The wish is stored first; a loop finishes what a crash interrupted. Repeating a call is harmless, and a deleted id never comes back.
 - **Not oversold.** Plans may promise 80 % of memory and disk, and there is a maximum number of machines. Then the answer is "full".
 - **Eight systems to choose from:** see below. [`src/systems.ts`](src/systems.ts) holds what differs between them; the walls, the limits and "no key: no login" are the same for all.
-- **Sleep:** a machine nobody uses for an hour is stopped and gives its memory back. The files stay, and a start wakes it.
+- **Sleep:** a machine nobody uses for 30 minutes is stopped and gives its memory back. The files stay, and a start wakes it.
 - **Abuse:** machines that look like mining or scanning are reported to the admins. The service never stops one by itself.
 
 ### The systems
@@ -78,6 +78,7 @@ All need a bearer token (audience `urn:crisper:rental`, scope `rental:backend`) 
 | `POST /v1/rentals/{id}/suspend`, `/start` (or `/resume`), `/restart` | Stop and keep the disk, start again, restart |
 | `POST /v1/rentals/{id}/export`, `GET .../exports/{export}` | A copy of the home folder, the list of packages and changed settings, at most 2 GB, kept 7 days |
 | `DELETE /v1/rentals/{id}` | Delete the machine with its disk; with `?permanent=true` older copies too |
+| `PUT /v1/rentals/{id}/ssh-key` | Another SSH key, body `{"ssh_public_key"}` |
 | `GET /v1/rentals/{id}/usage` | Processor and memory in percent of the plan, and the running time of this week |
 | `GET /v1/capacity` | `{"state", "used", "total"}`, state `normal`, `busy` or `full` |
 | `GET /v1/capabilities` | Says that public pages are locked |

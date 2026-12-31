@@ -25,10 +25,10 @@ BACKGROUND LOOPS (one active copy, by a PostgreSQL session lock)
   capacity 5 min      room on the host; removes the oldest day of snapshots when the pool is 85 % full
   reconcile 30 s      finishes interrupted creates and deletes, restarts machines switched off from inside, stops suspended ones and those past max_runtime_seconds
                       (with a warning inside 15 and 5 minutes before), starts a machine again whose first process has died
-  sleep 1 min         stops machines nobody used for IDLE_MINUTES (60; 0 = off): no login through the jump host, processor below 2 % of the plan, hardly
+  sleep 1 min         stops machines nobody used for IDLE_MINUTES (30; 0 = off): no login through the jump host, processor below 2 % of the plan, hardly
                       any traffic. The disk stays; POST start wakes it. When this cannot be measured, nobody is stopped.
   metering 5 min      usage samples; reports machines that look like mining or scanning (log + rental_abuse_suspects). It never suspends by itself.
-  exports 5 s         one export at a time: home folder without caches, list of packages, changed settings -> exports bucket. At most 2 GB, kept 7 days.
+  exports 5 s         one export at a time: home folder without caches, list of packages, changed settings -> bucket S3_BUCKET. At most 2 GB, kept 7 days.
                       Written to the machine's own disk first. A stopped machine is started for it and stopped again. Works while the machine runs;
                       one that is paused meanwhile is copied again from the start.
   outbox 1 s          rental.state_changed to RabbitMQ. We create nothing there and listen to nothing. When the broker or its exchange crisper.events is
@@ -48,6 +48,9 @@ FOR THE PAGES OF THE CORE
   PUT with "restore_from": <export_id>   a NEW rental, filled from a copy of the same student that is "ready". "pending" until the files are in it. Files go home; installed
                                 programs do not come back: their list and the old settings lie in ~/last-machine. Errors: 404 unknown_export, 409 export_not_ready, 501 exports_off.
                                 Does not fit on the disk: "failed" with the reason, stopped; a larger plan and resume try again. The key of the bucket needs READ for this.
+  PUT /v1/rentals/{id}/ssh-key  {ssh_public_key}: the new key instead of the one from the form; 409 "suspended" while it is stopped. Keys the student added in
+                                ~/.ssh/authorized_keys stay. A later PUT of the rental must carry the new key, or it brings the old one back. The jump host knows it
+                                after 10 seconds; a machine younger than 2 minutes a little later. Connections that are open already stay open: restart ends them.
 
 SYSTEMS
   Offered = in the setting IMAGES and the image is on this machine. GET /v1/images shows them in the order of src/systems.ts.

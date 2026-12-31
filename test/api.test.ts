@@ -17,7 +17,7 @@ import type { Store } from '../src/store.js';
 import { Sleep } from '../src/sleep.js';
 import { LiveUsage, reading } from '../src/usage.js';
 import { FakeIncus } from './fake-incus.js';
-import { ISSUER, freshStore, issuerKeys, newOwner, newRental, plan, sshKey } from './helpers.js';
+import { ISSUER, freshStore, issuerKeys, newOwner, newRental, plan, rsaKey, sshKey } from './helpers.js';
 
 class MemoryObjects implements ObjectStore {
   readonly all = new Map<string, number>();
@@ -58,7 +58,7 @@ beforeEach(async () => {
   await store.pool.query('TRUNCATE rentals, outbox, exports, usage_counters, usage_samples');
   fake = new FakeIncus();
   await fake.start();
-  cfg = loadConfig({ ENV_NAME: 'dev', OIDC_ISSUER: ISSUER, OIDC_JWKS: JSON.stringify(keys.jwks), DATABASE_URL: 'unused', INCUS_SOCKET: fake.socket, BASTION_HOST: 'jump.example', ANSWER_MS: '1000' });
+  cfg = loadConfig({ ENV_NAME: 'dev', OIDC_ISSUER: ISSUER, OIDC_JWKS: JSON.stringify(keys.jwks), DATABASE_URL: 'unused', INCUS_SOCKET: fake.socket, BASTION_HOST: 'jump.example', ANSWER_MS: '1000', IDLE_MINUTES: '60' });
   incus = new Incus(cfg.incusSocket, 1);
   objects = new MemoryObjects();
   const built = buildApp({
@@ -271,6 +271,50 @@ describe('lifecycle', () => {
       fake.files.clear();
       await rentals.reconcileOnce();
       expect(file(id)).toBeUndefined(); // once is enough
+    });
+  });
+
+  describe('PUT ssh-key', () => {
+    const setKey = (id: string, key: unknown) => app.inject({ method: 'PUT', url: `/v1/rentals/${id}/ssh-key`, headers: auth, payload: { ssh_public_key: key } });
+    const file = (id: string) => fake.files.get(`${instanceName(id)}:/etc/ssh/crisper_keys`);
+    const plain = (key: string) => key.split(' ').slice(0, 2).join(' ');
+
+    it('replaces the key in the machine and at the jump host, touches no other file, and is safe to repeat', async () => {
+      const { id, b } = await rent();
+      machine(id).created_at = new Date(Date.now() - 600_000).toISOString();
+      const key = sshKey('new laptop');
+      for (let i = 0; i < 2; i++) {
+        const r = await setKey(id, key);
+        expect([r.statusCode, r.json().state, r.json().message]).toEqual([200, 'running', 'The machine is running.']);
+      }
+      expect([...fake.files]).toEqual([[`${instanceName(id)}:/etc/ssh/crisper_keys`, `${plain(key)}\n`]]);
+      const jump = jumpKeys(await incus.listAllInstances());
+      expect(jump).toContain(plain(key));
+      expect(jump).not.toContain(plain(b.spec.ssh_public_key));
+    });
+
+    it('says so when the machine cannot take it yet, and brings it later', async () => {
+      const { id } = await rent();
+      const key = sshKey();
+      expect((await setKey(id, key)).json()).toMatchObject({ state: 'running', message: expect.stringContaining('in a few minutes') });
+      expect(file(id)).toBeUndefined();
+      machine(id).created_at = new Date(Date.now() - 600_000).toISOString();
+      await rentals.reconcileOnce();
+      expect(file(id)).toBe(`${plain(key)}\n`);
+    });
+
+    it('refuses what the order refuses, a paused machine and an unknown one, and then changes nothing', async () => {
+      const { id, b } = await rent();
+      for (const bad of [undefined, 'hello', `command="x" ${sshKey()}`, `${sshKey()}\n${sshKey()}`, rsaKey(2048)]) expect((await setKey(id, bad)).statusCode).toBe(422);
+      expect((await app.inject({ method: 'PUT', url: `/v1/rentals/${id}/ssh-key`, headers: auth })).statusCode).toBe(422);
+      await post(id, 'suspend');
+      const r = await setKey(id, sshKey());
+      expect([r.statusCode, r.json().code]).toEqual([409, 'suspended']);
+      expect(r.json().title).toContain('Resume first');
+      expect(machine(id).config[KEY.sshKey]).toBe(plain(b.spec.ssh_public_key));
+      expect((await setKey(newRental(), sshKey())).json().code).toBe('unknown_rental');
+      await del(id);
+      expect((await setKey(id, sshKey())).json().code).toBe('deleted');
     });
   });
 

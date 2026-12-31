@@ -155,7 +155,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     exports: env.S3_ENDPOINT
       ? {
           endpoint: env.S3_ENDPOINT, region: env.S3_REGION ?? 'garage', accessKey: need(env, 'S3_ACCESS_KEY'), secretKey: need(env, 'S3_SECRET_KEY'),
-          bucket: env.S3_BUCKET ?? 'exports', forcePathStyle: env.S3_FORCE_PATH_STYLE !== 'false',
+          bucket: env.S3_BUCKET || 'exports-linux', forcePathStyle: env.S3_FORCE_PATH_STYLE !== 'false',
         }
       : undefined,
     usage: { intervalSeconds: num(env, 'USAGE_INTERVAL_SECONDS', 300), retentionDays: Math.max(90, num(env, 'USAGE_RETENTION_DAYS', 90)) },
@@ -176,7 +176,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     allowVms: env.ALLOW_VMS === '1',
     capacity: { memoryShare: num(env, 'HOST_MEMORY_SHARE', 0.8), storageShare: num(env, 'HOST_STORAGE_SHARE', 0.8), poolAlarm: num(env, 'POOL_ALARM', 0.85), maxMachines: num(env, 'MAX_MACHINES', 15), maxRented: num(env, 'MAX_RENTED', 2 * num(env, 'MAX_MACHINES', 15)),
       smallest: json(env, 'SMALLEST_PLAN', { memoryMib: 512, storageGib: 5 }), busyLoad: num(env, 'BUSY_LOAD', 1), busyMemory: num(env, 'BUSY_MEMORY', 0.1) },
-    idleMinutes: env.IDLE_MINUTES === '0' ? 0 : num(env, 'IDLE_MINUTES', 60),
+    idleMinutes: env.IDLE_MINUTES === '0' ? 0 : num(env, 'IDLE_MINUTES', 30),
     snapshotSchedule: env.SNAPSHOT_SCHEDULE ?? '@daily',
     snapshotExpiry: env.SNAPSHOT_EXPIRY ?? '5d',
     diskRead: speed(env, 'DISK_READ_LIMIT', '40MB'),

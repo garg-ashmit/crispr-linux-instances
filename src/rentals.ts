@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import type { FastifyBaseLogger } from 'fastify';
 import { Incus, IncusError, type Instance } from './incus/client.js';
 import {
-  KEY, PolicyError, addressPlan, checkId, checkPlan, checkRentalId, checkSpec, instanceConfig, instanceDevices, instanceName, projectConfig, projectName,
+  KEY, PolicyError, addressPlan, checkId, checkPlan, checkRentalId, checkSpec, checkSshKey, instanceConfig, instanceDevices, instanceName, projectConfig, projectName,
   type Plan, type Spec,
 } from './incus/policy.js';
 import { Capacity, need } from './capacity.js';
@@ -280,27 +280,49 @@ export class Rentals {
       }
       this.log.info({ rental_id: rentalId, sub: ownerSub, action: 'update_plan', plan }, 'rental plan updated');
     }
-    if (inst.config[KEY.sshKey] !== spec.ssh_public_key) {
-      // From here on the bastion only lets the new key through; the loop repeats the rest until it is done.
-      await this.incus.patchInstance(inst.project, inst.name, { config: { [KEY.sshKey]: spec.ssh_public_key, [KEY.updatedAt]: new Date().toISOString() } });
-      this.log.info({ rental_id: rentalId, sub: ownerSub, action: 'change_key', key: fingerprint(spec.ssh_public_key) }, 'rental key changed');
-      await this.installKey((await this.incus.getInstance(inst.project, inst.name))!);
-    }
+    await this.changeKey(inst, spec.ssh_public_key);
     return this.settle(inst);
   }
 
+  /** PUT /ssh-key: replaces the key of the rental form. Keys the student added in the home folder are not touched. */
+  setKey(rentalId: string, body: unknown): Promise<RentalView> {
+    checkRentalId(rentalId);
+    const key = checkSshKey((body as { ssh_public_key?: unknown } | null)?.ssh_public_key);
+    return this.change('ssh-key', rentalId, async () => {
+      const inst = await this.mustFind(rentalId);
+      if ((await this.store.rental(rentalId))?.deleting_at) throw new Conflict('This rental is being deleted.', 'deleted');
+      if (inst.config[KEY.desired] !== 'running') throw new Conflict('Resume first. The key can only be changed while the machine runs.', 'suspended');
+      const installed = await this.changeKey(inst, key);
+      const v = await this.settle(inst);
+      return installed || v.state !== 'running' ? v : { ...v, message: 'The machine is running. The new key works in a few minutes.' };
+    });
+  }
+
+  /** false: the machine does not have it yet, the reconcile loop goes on trying. */
+  private async changeKey(inst: Instance, key: string): Promise<boolean> {
+    if (inst.config[KEY.sshKey] !== key) {
+      // From here on the bastion only lets the new key through; the loop repeats the rest until it is done.
+      await this.incus.patchInstance(inst.project, inst.name, { config: { [KEY.sshKey]: key, [KEY.updatedAt]: new Date().toISOString() } });
+      this.log.info({ rental_id: inst.config[KEY.rentalId], sub: inst.config[KEY.ownerSub], action: 'change_key', key: fingerprint(key) }, 'rental key changed');
+    }
+    const now = (await this.incus.getInstance(inst.project, inst.name))!;
+    return this.installKey(now);
+  }
+
   /** Puts a changed key into the machine. If that is not possible now, the reconcile loop tries again. */
-  private async installKey(inst: Instance): Promise<void> {
+  private async installKey(inst: Instance): Promise<boolean> {
     const key = inst.config[KEY.sshKey];
-    if (!key || key === (inst.config[KEY.keyInstalled] ?? key)) return;
+    if (!key || key === (inst.config[KEY.keyInstalled] ?? key)) return true;
     // A VM takes files only while it runs. During the first boot cloud-init would write the first key over ours.
-    if ((inst.type === 'virtual-machine' && inst.status !== 'Running') || Date.now() - Date.parse(inst.created_at) < FIRST_BOOT_MS) return;
+    if ((inst.type === 'virtual-machine' && inst.status !== 'Running') || Date.now() - Date.parse(inst.created_at) < FIRST_BOOT_MS) return false;
     try {
       await this.incus.putFile(inst.project, inst.name, KEY_FILE, `${key}\n`);
       await this.incus.patchInstance(inst.project, inst.name, { config: { [KEY.keyInstalled]: key } });
       this.log.info({ rental_id: inst.config[KEY.rentalId], sub: inst.config[KEY.ownerSub], action: 'install_key' }, 'new key installed');
+      return true;
     } catch (err) {
       this.log.warn({ err, rental_id: inst.config[KEY.rentalId] }, 'new key not installed yet');
+      return false;
     }
   }
 

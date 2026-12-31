@@ -13,6 +13,14 @@ describe('settings', () => {
     for (const v of ['50', '0MB', '50MB,300iops', 'fast']) expect(() => loadConfig({ ...good, DISK_WRITE_LIMIT: v })).toThrow('DISK_WRITE_LIMIT');
   });
 
+  it('sleep after 30 minutes unless set, and a bucket of our own', () => {
+    expect(loadConfig(good).idleMinutes).toBe(30);
+    expect(loadConfig({ ...good, IDLE_MINUTES: '0' }).idleMinutes).toBe(0);
+    const s3 = { ...good, S3_ENDPOINT: 'https://files.example', S3_ACCESS_KEY: 'a', S3_SECRET_KEY: 'b' };
+    expect(loadConfig(s3).exports?.bucket).toBe('exports-linux');
+    expect(loadConfig({ ...s3, S3_BUCKET: 'other' }).exports?.bucket).toBe('other');
+  });
+
   it('offers only systems we know how to prepare', () => {
     expect(() => loadConfig({ ...good, IMAGES: '{"windows":{"alias":"x"}}' })).toThrow('unknown system windows');
   });
