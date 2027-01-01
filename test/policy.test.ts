@@ -107,7 +107,7 @@ describe('ssh key', () => {
     expect(ud.startsWith('#cloud-config\n')).toBe(true);
     const doc = JSON.parse(ud.slice('#cloud-config\n'.length));
     expect(doc.write_files.filter((f: { content: string }) => f.content.includes(k.split(' ')[1]!))).toMatchObject([{ path: '/etc/ssh/crisper_keys', content: `${k}\n` }]);
-    expect(doc.write_files.find((f: { path: string }) => f.path === '/etc/motd').content).toContain('This machine is not backed up. Keep a copy in git or on your own computer.');
+    expect(doc.write_files.find((f: { path: string }) => f.path === '/etc/profile.d/crispr-motd.sh').content).toContain('Not backed up (keep copies in git)');
     expect(doc.ssh_pwauth).toBe(false);
     expect(doc.users[0].lock_passwd).toBe(true);
   });
@@ -127,7 +127,7 @@ describe('operating systems', () => {
     expect(d.users).toHaveLength(1);
     // "*" is what no password can ever match.
     expect(d.users[0].lock_passwd === true || d.users[0].passwd === '*').toBe(true);
-    expect(d.write_files.find((f: { path: string }) => f.path === '/etc/motd').content).toContain('This machine is not backed up.');
+    expect(d.write_files.find((f: { path: string }) => f.path === '/etc/profile.d/crispr-motd.sh').content).toContain('Not backed up');
   });
 
   it('says what is different: groups, services, updates, and the rules for Kali', () => {
@@ -137,7 +137,7 @@ describe('operating systems', () => {
     expect(JSON.stringify(doc('debian-13'))).toContain('Unattended-Upgrade');
     expect(JSON.stringify(doc('kali'))).not.toContain('Unattended-Upgrade');
     expect(SYSTEMS.kali!.note).toContain('Scanning or attacking others is forbidden and is reported.');
-    expect(doc('kali').write_files.find((f: { path: string }) => f.path === '/etc/motd').content).toContain('Scanning or attacking others is forbidden');
+    expect(doc('kali').write_files.find((f: { path: string }) => f.path === '/etc/profile.d/crispr-motd.sh').content).toContain('scanning campus/LAN');
   });
 });
 

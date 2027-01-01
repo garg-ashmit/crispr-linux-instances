@@ -1,3 +1,4 @@
+import { motdScript, promptScript } from './motd.js';
 import { SYSTEMS } from './systems.js';
 
 /**
@@ -16,7 +17,7 @@ export const KEY_FILE = '/etc/ssh/crisper_keys';
 export const NO_BACKUP = 'This machine is not backed up. Keep a copy in git or on your own computer.';
 
 export function userData(sshKey: string, image: string, idleMinutes = 0): string {
-  const { family: f, login } = SYSTEMS[image]!;
+  const { family: f } = SYSTEMS[image]!;
   const apt = f.packages?.includes('unattended-upgrades');
   const doc = {
     users: [
@@ -47,7 +48,9 @@ export function userData(sshKey: string, image: string, idleMinutes = 0): string
           '',
         ].join('\n'),
       },
-      { path: '/etc/motd', permissions: '0644', content: `\n${NO_BACKUP}\n${idleMinutes ? `Nobody here and nothing running for ${idleMinutes} minutes: it goes to sleep. Files stay; start it again on the website.\n` : ''}${login ? `${login}\n` : ''}\n` },
+      { path: '/etc/motd', permissions: '0644', content: '' },
+      { path: '/etc/profile.d/crispr-motd.sh', permissions: '0755', content: motdScript(image, SYSTEMS[image]!.name, idleMinutes) },
+      { path: '/etc/profile.d/crispr-prompt.sh', permissions: '0644', content: promptScript(image) },
       { path: KEY_FILE, permissions: '0644', content: `${sshKey}\n` },
       ...(apt ? [{
         path: '/etc/apt/apt.conf.d/20auto-upgrades',
