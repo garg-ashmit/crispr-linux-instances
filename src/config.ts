@@ -76,6 +76,8 @@ export interface AbuseSettings {
   cpuShare: number;
   /** Packets per second sent on average, with few answers. Low on purpose: with half a slow CPU a scanner sends only about 80. */
   packetsPerSecond: number;
+  /** log: report only. stop: auto-stop machine after two checks >= 10 min apart (never blocks a person). */
+  action: 'log' | 'stop';
 }
 
 export interface ImageSource {
@@ -159,7 +161,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
         }
       : undefined,
     usage: { intervalSeconds: num(env, 'USAGE_INTERVAL_SECONDS', 300), retentionDays: Math.max(90, num(env, 'USAGE_RETENTION_DAYS', 90)) },
-    abuse: { hours: num(env, 'ABUSE_HOURS', 6), cpuShare: num(env, 'ABUSE_CPU_SHARE', 0.9), packetsPerSecond: num(env, 'ABUSE_PACKETS_PER_SECOND', 40) },
+    abuse: { hours: num(env, 'ABUSE_HOURS', 6), cpuShare: num(env, 'ABUSE_CPU_SHARE', 0.9), packetsPerSecond: num(env, 'ABUSE_PACKETS_PER_SECOND', 40), action: env.ABUSE_ACTION === 'stop' ? 'stop' : 'log' },
     answerMs: num(env, 'ANSWER_MS', 7000),
     logLevel: env.LOG_LEVEL ?? 'info',
     incusSocket: env.INCUS_SOCKET ?? '/var/lib/incus/unix.socket',

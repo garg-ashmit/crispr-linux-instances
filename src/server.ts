@@ -10,7 +10,7 @@ import { AmqpPublisher, relayOnce } from './outbox.js';
 import { Rentals } from './rentals.js';
 import { Sleep } from './sleep.js';
 import { Leader, Store } from './store.js';
-import { LiveUsage, reading, suspicions } from './usage.js';
+import { AbuseTracker, LiveUsage, reading, suspicions } from './usage.js';
 
 const cfg = loadConfig();
 const logError = (what: string) => (err: Error): void =>
@@ -46,6 +46,7 @@ rentals.hooks = {
 const suspects = new Gauge({ name: 'rental_abuse_suspects', help: 'Rentals with a pattern like mining or scanning', labelNames: ['kind'], registers: [metrics] });
 const share = new Gauge({ name: 'host_share', help: 'Share in use: memory and storage promised to plans (of what may be promised), pool really filled', labelNames: ['kind'], registers: [metrics] });
 let known = new Set<string>();
+const abuseTracker = new AbuseTracker();
 
 async function capacity(): Promise<void> {
   const s = await rentals.capacity.shares(await incus.listAllInstances());
@@ -60,6 +61,13 @@ async function meter(): Promise<void> {
   const found = suspicions(await store.activity(cfg.abuse.hours), new Map([...byId].map(([id, i]) => [id, JSON.parse(i.config[KEY.plan]!) as Plan])), cfg.abuse);
   for (const s of found) {
     if (!known.has(`${s.kind} ${s.rental_id}`)) app.log.warn({ ...s, sub: byId.get(s.rental_id)?.config[KEY.ownerSub] }, 'suspicious use of a machine');
+  }
+  const confirmed = abuseTracker.check(found, Date.now());
+  for (const c of confirmed) {
+    app.log.warn({ ...c, action: cfg.abuse.action, sub: byId.get(c.rental_id)?.config[KEY.ownerSub] }, 'confirmed abuse on machine');
+    if (cfg.abuse.action === 'stop') {
+      await rentals.restrict(c.rental_id, c.kind, c.facts, c.since).catch((e: unknown) => app.log.error({ rental_id: c.rental_id, err: (e as Error).message }, 'auto-restrict failed'));
+    }
   }
   known = new Set(found.map((s) => `${s.kind} ${s.rental_id}`));
   for (const kind of ['mining', 'scanning'] as const) suspects.set({ kind }, found.filter((s) => s.kind === kind).length);

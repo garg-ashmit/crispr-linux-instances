@@ -22,7 +22,9 @@ export interface RentalView {
   endpoints: { kind: 'ssh'; host: string; port: number; user: string; command: string }[];
   message: string;
   /** Why the service stopped it by itself. */
-  reason: 'idle' | 'time_over' | null;
+  reason: 'idle' | 'time_over' | 'restricted' | null;
+  /** Set when automatically stopped after confirmed abuse (files kept). */
+  restricted?: { kind: string; since: string; facts: Record<string, unknown> } | null;
   /** Nobody uses it since, and it is stopped then (UTC). null: not running, or sleep is off. */
   idle_since: string | null;
   sleeps_at: string | null;
@@ -85,6 +87,7 @@ const MSG = {
   died: 'The machine stopped working and is being started again. Your files are safe.',
   idle: 'The machine sleeps because nobody used it. Your files are safe. Start it when you need it.',
   timeOver: 'The time of this session is over. The machine was stopped; your files are safe.',
+  restricted: 'The machine was stopped automatically because of rule-breaking activity. Your files are kept. Contact the club.',
   deleting: 'The machine is being deleted.',
   deleted: 'The machine and its data were deleted.',
   gone: 'The machine no longer exists on the server.',
@@ -202,11 +205,15 @@ export class Rentals {
   private view(inst: Instance, row?: RentalRow): RentalView {
     const desired = inst.config[KEY.desired] ?? 'running';
     const reason = desired === 'suspended' ? (inst.config[KEY.reason] || null) as RentalView['reason'] : null;
+    let restricted: RentalView['restricted'] = null;
+    if (inst.config[KEY.restricted]) {
+      try { restricted = JSON.parse(inst.config[KEY.restricted]!) as RentalView['restricted']; } catch { restricted = null; }
+    }
     const [state, message]: [RentalState, string] =
       row?.deleting_at ? ['pending', MSG.deleting]
       : inst.config[KEY.message] ? ['failed', inst.config[KEY.message]!]
       : desired === 'running' ? (inst.status !== 'Running' ? ['pending', MSG.creating] : inst.config[KEY.restore] ? ['pending', MSG.restoring] : ['running', MSG.running])
-      : inst.status === 'Stopped' ? ['suspended', reason === 'idle' ? MSG.idle : reason === 'time_over' ? MSG.timeOver : MSG.suspended] : ['pending', MSG.stopping];
+      : inst.status === 'Stopped' ? ['suspended', reason === 'idle' ? MSG.idle : reason === 'time_over' ? MSG.timeOver : reason === 'restricted' ? MSG.restricted : MSG.suspended] : ['pending', MSG.stopping];
     const ip = inst.devices.eth0?.['ipv4.address'];
     return {
       rental_id: inst.config[KEY.rentalId]!,
@@ -217,6 +224,7 @@ export class Rentals {
         : [],
       message,
       reason,
+      restricted,
       ...(sleepTimes(inst, row?.active_at ?? null, this.cfg.idleMinutes) ?? { idle_since: null, sleeps_at: null }),
       created_at: inst.created_at,
       updated_at: inst.config[KEY.updatedAt] ?? inst.created_at,
@@ -500,7 +508,18 @@ export class Rentals {
     });
   }
 
-  private async suspendNow(inst: Instance, reason: 'idle' | 'time_over' | '' = ''): Promise<RentalView> {
+  /** Stop a machine automatically for confirmed abuse (keeps files, sets KEY.restricted). */
+  async restrict(rentalId: string, kind: string, facts: Record<string, unknown>, since = new Date().toISOString()): Promise<RentalView | undefined> {
+    checkRentalId(rentalId);
+    return this.locked(rentalId, async () => {
+      const inst = await this.incus.findInstance(instanceName(rentalId));
+      if (!inst || inst.config[KEY.desired] === 'suspended') return undefined;
+      await this.incus.patchInstance(inst.project, inst.name, { config: { [KEY.restricted]: JSON.stringify({ kind, since, facts }) } });
+      return this.suspendNow(inst, 'restricted');
+    });
+  }
+
+  private async suspendNow(inst: Instance, reason: 'idle' | 'time_over' | 'restricted' | '' = ''): Promise<RentalView> {
     const rentalId = inst.config[KEY.rentalId]!;
     await this.incus.patchInstance(inst.project, inst.name, { config: {
       [KEY.desired]: 'suspended', 'boot.autostart': 'false', [KEY.updatedAt]: new Date().toISOString(), [KEY.reason]: reason, [KEY.sleptAt]: reason === 'idle' ? new Date().toISOString() : '',
@@ -529,7 +548,7 @@ export class Rentals {
       const started = slept ? new Date(Date.parse(inst.config[KEY.startedAt]!) + Date.now() - slept).toISOString() : now;
       try {
         await this.capacity.reserve(rentalId, need(JSON.parse(inst.config[KEY.plan]!) as Plan, true), () => this.incus.patchInstance(inst.project, inst.name, {
-          config: { [KEY.desired]: 'running', 'boot.autostart': 'true', [KEY.updatedAt]: now, [KEY.reason]: '', [KEY.sleptAt]: '', ...(again ? {} : { [KEY.startedAt]: started }) },
+          config: { [KEY.desired]: 'running', 'boot.autostart': 'true', [KEY.updatedAt]: now, [KEY.reason]: '', [KEY.restricted]: '', [KEY.sleptAt]: '', ...(again ? {} : { [KEY.startedAt]: started }) },
         }));
       } catch (e) {
         if (e instanceof PolicyError && e.code === 'full') throw new Conflict('All places for running machines are taken at the moment. Your files are safe. Try again in a few minutes.', 'full');

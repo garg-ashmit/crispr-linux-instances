@@ -47,8 +47,10 @@ export const KEY = {
   keyInstalled: 'user.crisper.ssh_key_installed',
   desired: 'user.crisper.desired',
   message: 'user.crisper.message',
-  /** Why we stopped it ourselves: "idle" or "time_over". Empty: the core asked for it. */
+  /** Why we stopped it ourselves: "idle", "time_over" or "restricted". Empty: the core asked for it. */
   reason: 'user.crisper.reason',
+  /** JSON {kind, since, facts} when auto-restricted for abuse. Cleared when an admin unlocks and it resumes. */
+  restricted: 'user.crisper.restricted',
   /** When it went to sleep: that time does not count against plan.max_runtime_seconds. */
   sleptAt: 'user.crisper.slept_at',
   /** Export whose files still have to go into this new machine. Empty: nothing to do. */

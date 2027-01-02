@@ -29,20 +29,52 @@ export function reading(inst: Instance): Reading {
 }
 
 export type Suspicion = 'mining' | 'scanning';
+export interface SuspicionHit { rental_id: string; kind: Suspicion; facts: Record<string, number> }
+export interface ConfirmedRestriction { rental_id: string; kind: Suspicion; since: string; facts: Record<string, number> }
+export const CONFIRM_GAP_MS = 10 * 60_000;
 
 /**
- * Patterns worth a look by an admin. Reports only: suspending is their decision, through the core.
- * mining: CPU near the plan's limit for the whole window. scanning: many small packets sent, few answers.
+ * Patterns worth a look by an admin.
+ * mining: CPU near the plan's limit for the whole window (default 6 h * 0.9 = 5.4 h, so a 30-min compile does not trigger).
+ * scanning: many small packets sent, few answers.
  */
-export function suspicions(all: Activity[], plans: Map<string, Plan>, a: AbuseSettings): { rental_id: string; kind: Suspicion }[] {
+export function suspicions(all: Activity[], plans: Map<string, Plan>, a: Pick<AbuseSettings, 'hours' | 'cpuShare' | 'packetsPerSecond'>): SuspicionHit[] {
   return all.flatMap((u) => {
     const plan = plans.get(u.rental_id);
     if (!plan || !u.seconds) return [];
-    const out: { rental_id: string; kind: Suspicion }[] = [];
-    if (u.seconds >= a.hours * 3600 * 0.9 && u.cpu / (u.seconds * (plan.cpu_millicores / 1000)) >= a.cpuShare) out.push({ rental_id: u.rental_id, kind: 'mining' });
-    if (u.seconds >= 600 && u.txPackets / u.seconds >= a.packetsPerSecond && u.egressBytes / u.txPackets < 120 && u.rxPackets < u.txPackets / 4) out.push({ rental_id: u.rental_id, kind: 'scanning' });
+    const out: SuspicionHit[] = [];
+    const cpuShare = u.cpu / (u.seconds * (plan.cpu_millicores / 1000));
+    const txPps = u.txPackets / u.seconds;
+    if (u.seconds >= a.hours * 3600 * 0.9 && cpuShare >= a.cpuShare) {
+      out.push({ rental_id: u.rental_id, kind: 'mining', facts: { seconds: Math.round(u.seconds), cpu_share: Math.round(cpuShare * 1000) / 1000, window_hours: a.hours } });
+    }
+    if (u.seconds >= 600 && txPps >= a.packetsPerSecond && u.egressBytes / u.txPackets < 120 && u.rxPackets < u.txPackets / 4) {
+      out.push({ rental_id: u.rental_id, kind: 'scanning', facts: { seconds: Math.round(u.seconds), tx_pps: Math.round(txPps * 10) / 10, rx_packets: u.rxPackets, tx_packets: u.txPackets } });
+    }
     return out;
   });
+}
+
+/** Requires a suspicion to hold across TWO checks at least 10 minutes apart before confirming a restriction. */
+export class AbuseTracker {
+  private readonly firstSeen = new Map<string, number>();
+
+  check(hits: SuspicionHit[], nowMs: number, gapMs = CONFIRM_GAP_MS): ConfirmedRestriction[] {
+    const active = new Set<string>();
+    const confirmed: ConfirmedRestriction[] = [];
+    for (const h of hits) {
+      const k = `${h.kind}:${h.rental_id}`;
+      active.add(k);
+      const first = this.firstSeen.get(k);
+      if (first === undefined) {
+        this.firstSeen.set(k, nowMs);
+      } else if (nowMs - first >= gapMs) {
+        confirmed.push({ rental_id: h.rental_id, kind: h.kind, since: new Date(nowMs).toISOString(), facts: h.facts });
+      }
+    }
+    for (const k of this.firstSeen.keys()) if (!active.has(k)) this.firstSeen.delete(k);
+    return confirmed;
+  }
 }
 
 /** GET /v1/rentals/{id}/usage. Percent of the plan, 0 to 100; null while the machine does not run. */
