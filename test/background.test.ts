@@ -129,6 +129,34 @@ describe('abuse detection', () => {
     expect(kinds({ txPackets: 5e6, egressBytes: 5e6 * 60, rxPackets: 1e5 })).toEqual(['scanning']);
     expect(kinds({ txPackets: 5e6, egressBytes: 5e6 * 60, rxPackets: 1e7 })).toEqual([]); // acknowledging a big download
   });
+
+  it('ignores old mining usage after an admin allows the machine again, until it mines for a full new window', async () => {
+    const rentalId = '00000000-0000-4000-8000-000000000099';
+    const owner = '00000000-0000-4000-8000-000000000001';
+    const p = new Map([[rentalId, plan() as Plan]]);
+    const now = Date.now();
+    const allowAt = new Date(now - 20 * 60_000); // allowed 20 minutes ago
+    const addSample = (end: Date, seconds: number, cpu: number) => db.store.pool.query(
+      `INSERT INTO usage_samples (rental_id, owner_sub, period_end, seconds_running, cpu_seconds, memory_byte_seconds, storage_bytes, egress_bytes, tx_packets, rx_packets)
+       VALUES ($1,$2,$3,$4,$5,0,0,0,0,0)`,
+      [rentalId, owner, end, seconds, cpu],
+    );
+    // Old 6 h mining before allowAt:
+    await addSample(new Date(allowAt.getTime() - 60_000), 6 * 3600, 6 * 3600 * 0.5 * 0.96);
+    // Without cutoff it triggers mining:
+    expect(suspicions(await db.store.activity(6, undefined, now), p, a).map((s) => s.kind)).toEqual(['mining']);
+    // 20 min normal use after allowAt: stays ON (old samples ignored!):
+    await addSample(new Date(now - 5_000), 20 * 60, 20 * 60 * 0.1);
+    const afterAllow = await db.store.activity(6, new Map([[rentalId, allowAt]]), now);
+    expect(afterAllow).toHaveLength(1);
+    expect(Math.round(afterAllow[0]!.seconds)).toBe(20 * 60);
+    expect(suspicions(afterAllow, p, a)).toEqual([]);
+    // Mining again for a full 6 h window after allowAt: triggers again!
+    const later = now + 6 * 3600_000;
+    await addSample(new Date(later - 5_000), 6 * 3600, 6 * 3600 * 0.5 * 0.96);
+    const afterRemine = await db.store.activity(6, new Map([[rentalId, allowAt]]), later);
+    expect(suspicions(afterRemine, p, a).map((s) => s.kind)).toEqual(['mining']);
+  });
 });
 
 describe('migrations', () => {

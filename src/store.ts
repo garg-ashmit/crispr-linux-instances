@@ -295,11 +295,27 @@ export class Store {
     return { week_start: start, until: now, items: [...items.values()].map((i) => ({ ...i, seconds_running: Math.round(i.seconds_running) })).sort((a, b) => a.rental_id.localeCompare(b.rental_id)) };
   }
 
-  /** What each rental did in the last hours, for abuse detection. */
-  async activity(hours: number): Promise<Activity[]> {
+  /** What each rental did in the last hours (ignoring samples before each rental's last start or allow time, if given), for abuse detection. */
+  async activity(hours: number, sinceByRental?: Map<string, Date>, nowMs = Date.now()): Promise<Activity[]> {
+    const windowStart = new Date(nowMs - hours * 3600_000);
+    const ids: string[] = [];
+    const cutoffs: Date[] = [];
+    if (sinceByRental) {
+      for (const [id, dt] of sinceByRental) {
+        if (!Number.isNaN(dt.getTime()) && dt.getTime() > windowStart.getTime()) {
+          ids.push(id);
+          cutoffs.push(dt);
+        }
+      }
+    }
     const { rows } = await this.pool.query<Record<string, string>>(
-      `SELECT rental_id, sum(seconds_running) AS seconds, sum(cpu_seconds) AS cpu, sum(egress_bytes) AS egress, sum(tx_packets) AS txp, sum(rx_packets) AS rxp
-       FROM usage_samples WHERE period_end > now() - $1::float8 * interval '1 hour' GROUP BY rental_id`, [hours]);
+      `SELECT u.rental_id, sum(u.seconds_running) AS seconds, sum(u.cpu_seconds) AS cpu, sum(u.egress_bytes) AS egress, sum(u.tx_packets) AS txp, sum(u.rx_packets) AS rxp
+       FROM usage_samples u
+       LEFT JOIN unnest($2::uuid[], $3::timestamptz[]) AS c(rental_id, cutoff) ON c.rental_id = u.rental_id
+       WHERE u.period_end > GREATEST($1::timestamptz, COALESCE(c.cutoff, $1::timestamptz))
+       GROUP BY u.rental_id`,
+      [windowStart, ids, cutoffs],
+    );
     return rows.map((r) => ({ rental_id: r.rental_id!, seconds: Number(r.seconds), cpu: Number(r.cpu), egressBytes: Number(r.egress), txPackets: Number(r.txp), rxPackets: Number(r.rxp) }));
   }
 

@@ -51,6 +51,8 @@ export const KEY = {
   reason: 'user.crisper.reason',
   /** JSON {kind, since, facts} when auto-restricted for abuse. Cleared when an admin unlocks and it resumes. */
   restricted: 'user.crisper.restricted',
+  /** When an admin allowed a restricted machine again; abuse detection ignores usage before this time. */
+  allowedAt: 'user.crisper.allowed_at',
   /** When it went to sleep: that time does not count against plan.max_runtime_seconds. */
   sleptAt: 'user.crisper.slept_at',
   /** Export whose files still have to go into this new machine. Empty: nothing to do. */

@@ -546,9 +546,10 @@ export class Rentals {
       // Sleep stops the clock of a session, it does not wind it back.
       const slept = Date.parse(inst.config[KEY.sleptAt] ?? '');
       const started = slept ? new Date(Date.parse(inst.config[KEY.startedAt]!) + Date.now() - slept).toISOString() : now;
+      const wasRestricted = !!inst.config[KEY.restricted];
       try {
         await this.capacity.reserve(rentalId, need(JSON.parse(inst.config[KEY.plan]!) as Plan, true), () => this.incus.patchInstance(inst.project, inst.name, {
-          config: { [KEY.desired]: 'running', 'boot.autostart': 'true', [KEY.updatedAt]: now, [KEY.reason]: '', [KEY.restricted]: '', [KEY.sleptAt]: '', ...(again ? {} : { [KEY.startedAt]: started }) },
+          config: { [KEY.desired]: 'running', 'boot.autostart': 'true', [KEY.updatedAt]: now, [KEY.reason]: '', [KEY.restricted]: '', ...(wasRestricted ? { [KEY.allowedAt]: now } : {}), [KEY.sleptAt]: '', ...(again ? {} : { [KEY.startedAt]: started }) },
         }));
       } catch (e) {
         if (e instanceof PolicyError && e.code === 'full') throw new Conflict('All places for running machines are taken at the moment. Your files are safe. Try again in a few minutes.', 'full');

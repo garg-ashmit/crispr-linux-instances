@@ -58,7 +58,14 @@ async function meter(): Promise<void> {
   const machines = (await incus.listAllInstances(true)).filter((i) => i.config[KEY.rentalId]);
   await store.addUsage(machines.map(reading));
   const byId = new Map(machines.map((i) => [i.config[KEY.rentalId]!, i]));
-  const found = suspicions(await store.activity(cfg.abuse.hours), new Map([...byId].map(([id, i]) => [id, JSON.parse(i.config[KEY.plan]!) as Plan])), cfg.abuse);
+  const sinceByRental = new Map<string, Date>();
+  for (const [id, inst] of byId) {
+    const started = Date.parse(inst.config[KEY.startedAt] ?? '') || 0;
+    const allowed = Date.parse(inst.config[KEY.allowedAt] ?? '') || 0;
+    const later = Math.max(started, allowed);
+    if (later > 0) sinceByRental.set(id, new Date(later));
+  }
+  const found = suspicions(await store.activity(cfg.abuse.hours, sinceByRental), new Map([...byId].map(([id, i]) => [id, JSON.parse(i.config[KEY.plan]!) as Plan])), cfg.abuse);
   for (const s of found) {
     if (!known.has(`${s.kind} ${s.rental_id}`)) app.log.warn({ ...s, sub: byId.get(s.rental_id)?.config[KEY.ownerSub] }, 'suspicious use of a machine');
   }
